@@ -163,8 +163,12 @@ def get_frame(q, frame, timeout=10.0):
             return data
 
 
-def drone_pose(world, vehicle_ids, alt_range):
+def drone_pose(world, vehicle_ids, alt_range, xrange=None):
     actors = [a for a in world.get_actors(vehicle_ids) if a.is_alive]
+    if xrange is not None:
+        actors = [a for a in actors if xrange[0] <= a.get_location().x < xrange[1]]
+        if not actors:
+            return None
     target = random.choice(actors).get_location() if actors else carla.Location()
     alt = random.uniform(*alt_range)
     pitch = random.uniform(-90.0, -45.0)
@@ -306,6 +310,8 @@ def main():
                     help="single-town mode: split train/val/test by map region along x")
     ap.add_argument("--split-q", type=float, nargs=2, default=[0.6, 0.8],
                     help="spawn-point x quantiles for train|val|test borders")
+    ap.add_argument("--split-ratio", type=float, nargs=3, default=[0.7, 0.15, 0.15],
+                    help="target train/val/test frame ratio for --spatial-split")
     ap.add_argument("--split-buffer", type=float, default=12.0,
                     help="metres around region borders to skip (prevents leakage)")
     ap.add_argument("--no-switch", action="store_true",
@@ -372,12 +378,18 @@ def main():
                     saved, attempts = 0, 0
                     while saved < per_weather and attempts < per_weather * 3:
                         attempts += 1
-                        tf, alt, pitch, tgt = drone_pose(world, vids, (args.alt_min, args.alt_max))
-                        fsplit = split
+                        fsplit, xr = split, None
                         if cut is not None:
-                            if min(abs(tgt.x - cut[0]), abs(tgt.x - cut[1])) < args.split_buffer:
-                                continue                     # too close to a region border -> leakage
-                            fsplit = "train" if tgt.x < cut[0] else ("val" if tgt.x < cut[1] else "test")
+                            # pick the split first (fixed ratios), then a target car inside that region
+                            fsplit = random.choices(["train", "val", "test"], weights=args.split_ratio)[0]
+                            b = args.split_buffer
+                            xr = {"train": (-1e9, cut[0] - b),
+                                  "val": (cut[0] + b, cut[1] - b),
+                                  "test": (cut[1] + b, 1e9)}[fsplit]
+                        pose = drone_pose(world, vids, (args.alt_min, args.alt_max), xr)
+                        if pose is None:
+                            continue
+                        tf, alt, pitch, tgt = pose
                         rgb_cam.set_transform(tf)
                         ins_cam.set_transform(tf)
                         for _ in range(args.ticks_per_save):
