@@ -34,14 +34,14 @@ Several small drones working together fix each weakness of a single drone:
 
 ```mermaid
 flowchart LR
-    subgraph Drone["Each drone (×4), fully autonomous"]
-        CAM[Camera] --> DET[YOLO11n<br/>vehicle detector]
-        DET --> ATTR[ResNet18<br/>make · color · type]
-        ATTR --> SCORE[Target score<br/>P(make)·P(color)·P(type)]
-        SCORE --> FSM[State machine<br/>SEARCH → VERIFY/CONFIRM<br/>→ TRACK / OVERWATCH]
+    subgraph Drone["Each drone (x4), fully autonomous"]
+        CAM["Camera"] --> DET["YOLO11n<br/>vehicle detector"]
+        DET --> ATTR["ResNet18<br/>make · color · type"]
+        ATTR --> SCORE["Target score<br/>P(make) x P(color) x P(type)"]
+        SCORE --> FSM["State machine<br/>SEARCH → VERIFY / CONFIRM<br/>→ TRACK / OVERWATCH"]
     end
-    FSM <-->|MQTT messages| BUS((Message bus))
-    BUS --> GS[Ground station<br/>map · alerts · tactical report]
+    FSM <-->|"MQTT messages"| BUS(("Message bus"))
+    BUS --> GS["Ground station<br/>map · alerts · tactical report"]
 ```
 
 **Perception, on every drone**
