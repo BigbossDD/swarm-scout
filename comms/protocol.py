@@ -2,29 +2,37 @@
 SwarmScout message bus.
 
 Every drone has its OWN bus client and only learns about the world from its own camera
-and from these messages. Two interchangeable buses:
+and from these messages. Interchangeable transports:
 
   MqttBus  - real network messaging through a Mosquitto broker (default, used in the demo)
   LocalBus - in-process, same interface (offline tests, or if no broker is running)
 
-Message = JSON dict: {"type": ..., "from": "drone_0", "t": <sim seconds>, ...payload}
-All messages go to topic  swarm/<type>.
+RadioClient wraps either one and simulates a short-range radio: a message is only heard
+within `radio_range` metres of whoever transmitted it, and every drone re-broadcasts what
+it hears (multi-hop relay, de-duplicated by message id) so the swarm forms a mesh.
+
+Message = JSON dict: {"type", "from" (origin), "t" (sim s), "mid", "hops", "hop_pos", ...payload}
 """
 import json
+import math
 import queue
 import threading
+from collections import deque
 
 TYPES = {
-    "HEARTBEAT":    "position, state, battery (1 Hz)",
-    "CLAIM":        "drone claims a search cell",
-    "CELL_DONE":    "drone finished searching a cell",
-    "CANDIDATE":    "possible target seen; names the peer asked to verify it",
-    "CAND_UPDATE":  "reporter's latest position of its candidate",
-    "CONFIRM":      "independent second sighting of a candidate",
-    "REJECT":       "candidate failed verification",
-    "LOCK":         "target confirmed by >= 2 drones; names the tracker",
-    "TRACK":        "tracker's target position / velocity (2 Hz)",
-    "HANDOFF":      "tracker hands the target to a peer (battery / lost)",
+    "HEARTBEAT":   "position, state, role, battery (1 Hz)",
+    "CLAIM":       "drone claims a search cell",
+    "CELL_DONE":   "drone finished searching a cell",
+    "CANDIDATE":   "possible target seen (reporter then auctions the verification)",
+    "CAND_UPDATE": "reporter's latest position / velocity of its candidate",
+    "AUCTION":     "task for sale: verify a candidate or take over tracking",
+    "BID":         "a drone's cost for an auctioned task",
+    "AWARD":       "auction winner",
+    "CONFIRM":     "plate read at close range matches the target",
+    "REJECT":      "candidate cleared (plate mismatch / lost / unreadable)",
+    "LOCK":        "target confirmed; names the tracker",
+    "TRACK":       "tracker's target position / velocity (2 Hz)",
+    "HANDOFF":     "tracker lost the target: everyone re-acquire",
 }
 
 
@@ -41,6 +49,7 @@ class _Inbox:
                 return out
 
 
+# --------------------------------------------------------------------------- in-process bus
 class LocalBus:
     """In-process broker. Create ONE LocalBus and call .client(name) per drone."""
     def __init__(self):
@@ -56,7 +65,7 @@ class LocalBus:
         with self._lock:
             self.count += 1
             for ib in self._inboxes:
-                if ib.me != msg["from"]:
+                if ib.me != msg.get("relay", msg["from"]) and ib.me != msg["from"]:
                     ib.q.put(msg)
 
 
@@ -64,9 +73,12 @@ class _LocalClient:
     def __init__(self, bus, name):
         self.bus, self.name, self.inbox, self.alive = bus, name, _Inbox(name), True
 
-    def publish(self, mtype, t, **payload):
+    def publish_raw(self, msg):
         if self.alive:
-            self.bus._deliver({"type": mtype, "from": self.name, "t": t, **payload})
+            self.bus._deliver(msg)
+
+    def publish(self, mtype, t, **payload):
+        self.publish_raw({"type": mtype, "from": self.name, "t": t, **payload})
 
     def receive(self):
         return self.inbox.drain() if self.alive else []
@@ -75,6 +87,7 @@ class _LocalClient:
         self.alive = False
 
 
+# --------------------------------------------------------------------------- MQTT bus
 class MqttBus:
     """Factory for MQTT clients (one per drone) on a Mosquitto broker."""
     def __init__(self, host="localhost", port=1883):
@@ -91,7 +104,7 @@ class _MqttClient:
         self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"swarmscout_{name}")
         self.c.on_message = self._on_message
         self.c.connect(host, port, keepalive=30)
-        self.c.subscribe("swarm/#", qos=1)
+        self.c.subscribe("swarm/#", qos=0)
         self.c.loop_start()
 
     def _on_message(self, client, userdata, m):
@@ -99,13 +112,15 @@ class _MqttClient:
             msg = json.loads(m.payload)
         except ValueError:
             return
-        if msg.get("from") != self.name:
+        if msg.get("from") != self.name and msg.get("relay") != self.name:
             self.inbox.q.put(msg)
 
-    def publish(self, mtype, t, **payload):
+    def publish_raw(self, msg):
         if self.alive:
-            msg = {"type": mtype, "from": self.name, "t": t, **payload}
-            self.c.publish(f"swarm/{mtype}", json.dumps(msg), qos=1)
+            self.c.publish(f"swarm/{msg['type']}", json.dumps(msg), qos=0)
+
+    def publish(self, mtype, t, **payload):
+        self.publish_raw({"type": mtype, "from": self.name, "t": t, **payload})
 
     def receive(self):
         return self.inbox.drain() if self.alive else []
@@ -114,3 +129,63 @@ class _MqttClient:
         self.alive = False
         self.c.loop_stop()
         self.c.disconnect()
+
+
+# --------------------------------------------------------------------------- short-range radio
+class RadioClient:
+    """
+    Wraps a bus client with a simulated radio.
+      radio_range : metres a transmission carries (math.inf = no limit, no relaying)
+      pos_fn      : returns this node's current (x, y)
+      relay       : whether this node re-broadcasts what it hears (drones yes, ground no)
+      max_hops    : relay limit per message
+    """
+    def __init__(self, inner, pos_fn, radio_range=math.inf, relay=True, max_hops=4):
+        self.inner, self.name, self.pos_fn = inner, inner.name, pos_fn
+        self.range, self.relay, self.max_hops = radio_range, relay, max_hops
+        self._seen, self._seen_q, self._n = set(), deque(), 0
+        self.stats = {"sent": 0, "heard": 0, "out_of_range": 0, "relayed": 0}
+
+    @property
+    def alive(self):
+        return self.inner.alive
+
+    def _mark(self, mid):
+        self._seen.add(mid); self._seen_q.append(mid)
+        if len(self._seen_q) > 20000:
+            self._seen.discard(self._seen_q.popleft())
+
+    def publish(self, mtype, t, **payload):
+        self._n += 1
+        x, y = self.pos_fn()
+        msg = {"type": mtype, "from": self.name, "t": t, "mid": f"{self.name}:{self._n}",
+               "hops": 0, "hop_pos": [round(x, 1), round(y, 1)], **payload}
+        self._mark(msg["mid"])
+        self.stats["sent"] += 1
+        self.inner.publish_raw(msg)
+
+    def receive(self):
+        out = []
+        me = self.pos_fn()
+        for msg in self.inner.receive():
+            mid = msg.get("mid")
+            if mid is None:
+                out.append(msg); continue
+            if mid in self._seen:
+                continue
+            hp = msg.get("hop_pos")
+            if hp is not None and math.hypot(hp[0] - me[0], hp[1] - me[1]) > self.range:
+                self.stats["out_of_range"] += 1          # not heard (a relayed copy may still arrive)
+                continue
+            self._mark(mid)
+            self.stats["heard"] += 1
+            out.append(msg)
+            if self.relay and math.isfinite(self.range) and msg.get("hops", 0) < self.max_hops:
+                fwd = dict(msg, hops=msg.get("hops", 0) + 1, hop_pos=[round(me[0], 1), round(me[1], 1)],
+                           relay=self.name)
+                self.stats["relayed"] += 1
+                self.inner.publish_raw(fwd)
+        return out
+
+    def close(self):
+        self.inner.close()

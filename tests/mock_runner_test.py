@@ -35,12 +35,20 @@ class Cam:
     def destroy(self): pass
 class BP:
     def set_attribute(self, *a): pass
+    def has_attribute(self, n): return True
 class Lib:
     def find(self, name): return BP()
 class Settings:
     synchronous_mode, fixed_delta_seconds = False, None
+class _J:
+    def __init__(self, i, x, y): self.id = i; self.bounding_box = types.SimpleNamespace(location=Location(x, y, 0))
+class _WP:
+    def __init__(self, j): self.is_junction = True; self._j = j
+    def get_junction(self): return self._j
 class Map:
     name = "Carla/Maps/MockTown"
+    def generate_waypoints(self, d):
+        return [_WP(_J(i * 10 + k, x, y)) for i, x in enumerate(range(-100, 101, 50)) for k, y in enumerate(range(-80, 81, 40))]
     def get_spawn_points(self):
         return [Transform(Location(x, y, 0.5)) for x in range(-100, 101, 25) for y in range(-80, 81, 20)]
 class Car:
@@ -53,6 +61,7 @@ class Car:
         if abs(self.y) > 80: self.h = -self.h
     def get_location(self): return Location(self.x, self.y, 0.0)
 CARS = [Car("target")] + [Car("decoy") for _ in range(25)]
+CARS[0].type_id = "vehicle.toyota.prius"
 class World:
     frame = 0
     def get_settings(self): return Settings()
@@ -60,6 +69,10 @@ class World:
     def get_map(self): return Map()
     def get_blueprint_library(self): return Lib()
     def spawn_actor(self, bp, tf): return Cam(tf)
+    def try_spawn_actor(self, bp, tf):
+        c = Car("twin"); c.set_autopilot = lambda *a: None; CARS.append(c); return c
+    def get_actors(self, ids):
+        s = set(ids); return [c for c in CARS if c.id in s]
     def tick(self):
         self.frame += 1
         for c in CARS: c.step(0.05)
@@ -69,6 +82,7 @@ class World:
 class TM:
     def set_synchronous_mode(self, v): pass
     def set_random_device_seed(self, s): pass
+    def get_port(self): return 8000
 class Client:
     def __init__(self, *a): self.w = World()
     def set_timeout(self, t): pass
@@ -91,12 +105,12 @@ class Perception:
         for c in CARS:
             uv = ground_to_pixel(c.x, c.y, pose, W, H, 90.0, 0.0)
             if uv is None or not (0 <= uv[0] < W and 0 <= uv[1] < H): continue
-            p = 0.95 if c.kind == "target" else 0.05
+            p = 0.95 if c.kind in ("target", "twin") else 0.05
             out.append({"box": (int(uv[0]) - 8, int(uv[1]) - 4, int(uv[0]) + 8, int(uv[1]) + 4), "cls": "car",
                         "det_conf": 0.9, "make": {"toyota": p}, "color": {"white": p}, "type": {"car": 1.0}})
         return out
 dl.Perception = Perception
-dl.spawn_world = lambda client, world, tm, args: (CARS[0], [])
+dl.spawn_world = lambda client, world, tm, args: (CARS[0], [c.id for c in CARS[1:]])
 sys.modules["drone_live"] = dl
 
 import cv2  # noqa: E402
@@ -105,8 +119,8 @@ cv2.imshow = lambda name, img: SHOTS.append(img) if len(SHOTS) % 50 == 0 or True
 cv2.waitKey = lambda d=0: -1
 cv2.destroyAllWindows = lambda: None
 import run_swarm  # noqa: E402
-sys.argv = ["run_swarm.py", "--show-gt", "--record", "--bus", "local", "--duration", "120", "--kill", "tracker+15",
-            "--battery", "100,100,100,100", "--out", str(ROOT / "tests" / "_mock_out")]
+sys.argv = ["run_swarm.py", "--show-gt", "--record", "--bus", "local", "--duration", "180", "--radio-range", "120",
+            "--battery", "100,100,100,60", "--drain", "0.5", "--out", str(ROOT / "tests" / "_mock_out")]
 run_swarm.main()
 
 cv2.imwrite(str(ROOT / "tests" / "_mock_out" / "screen.jpg"), SHOTS[len(SHOTS) * 2 // 3])

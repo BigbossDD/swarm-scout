@@ -1,17 +1,22 @@
 """
-SwarmScout mission in CARLA: N autonomous drones search the district for the target car,
-confirm it from two viewpoints, lock it and track it, talking only over MQTT.
+SwarmScout mission v2 in CARLA.
 
-  python sim\\run_swarm.py                                   # 4 drones, white toyota, live view
-  python sim\\run_swarm.py --kill tracker+20                 # kill the tracker 20 s after lock
-  python sim\\run_swarm.py --battery 40,100,100,100          # low-battery tracker -> handoff
-  python sim\\run_swarm.py --drones 1 --votes 1 --headless   # single-drone baseline (experiments)
-  python sim\\run_swarm.py --record                          # also saves mission.mp4
+N autonomous drones search the district for the target car, verify candidates by reading
+the plate up close, lock and track it, and keep it in sight despite identical decoys, an
+evasive driver, short-range radio and limited batteries. They talk only over (simulated) radio.
 
-Keys: q quit, p pause, g toggle ground-truth marker.
+  python sim\\run_swarm.py                                  # full v2 mission, live view
+  python sim\\run_swarm.py --radio-range 150                # short radio: relays + gossip
+  python sim\\run_swarm.py --kill tracker+20                # destroy the tracker 20 s after lock
+  python sim\\run_swarm.py --battery 100,100,100,40 --drain 0.6   # handoff + charging rotation
+  python sim\\run_swarm.py --no-plate --twins 3             # ablation: appearance only
+  python sim\\run_swarm.py --headless --seed 3 --duration 240     # experiments
+
+Keys: q quit, p pause, g toggle ground-truth markers.
 Outputs in runs\\swarm\\<time>\\ : events.jsonl, summary.json, (mission.mp4)
 
-Agents never read ground truth; the runner uses it only to score the mission.
+Agents never read ground truth. The runner uses it only (a) to simulate the close-range
+plate reader and the suspect noticing low drones, and (b) to score the mission.
 """
 import argparse
 import json
@@ -32,30 +37,38 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from agents.drone_agent import DroneAgent, SwarmConfig  # noqa: E402
 from agents.geometry import dist, ground_to_pixel  # noqa: E402
-from comms.protocol import LocalBus, MqttBus  # noqa: E402
+from comms.protocol import LocalBus, MqttBus, RadioClient  # noqa: E402
 from drone_live import ART, CHEN_RGB, Perception, spawn_world  # noqa: E402
 
 COLORS = [(255, 160, 0), (0, 200, 255), (60, 220, 60), (220, 80, 255), (255, 255, 0), (0, 128, 255)]
-STATE_SHORT = {"SEARCH": "SRCH", "VERIFY": "VRFY", "CONFIRM": "CONF", "TRACK": "TRACK", "OVERWATCH": "OVWT",
-               "REACQUIRE": "REAQ", "RTB": "RTB", "LANDED": "LAND", "DEAD": "DEAD"}
+SHORT = {"SEARCH": "SRCH", "VERIFY": "VRFY", "CONFIRM": "SCAN", "TRACK": "TRACK", "OVERWATCH": "OVWT",
+         "REACQUIRE": "REAQ", "IDCHECK": "IDCK", "RTB": "RTB", "CHARGING": "CHRG", "DEAD": "DEAD"}
+QUIET = ("HEARTBEAT", "CLAIM", "CELL_DONE", "TRACK", "CAND_UPDATE", "BID", "AUCTION")
 
 
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--drones", type=int, default=4)
-    ap.add_argument("--votes", type=int, default=2, help="drones that must see the target before lock")
+    ap.add_argument("--votes", type=int, default=2)
     ap.add_argument("--make", default="toyota")
     ap.add_argument("--color", default="white", choices=list(CHEN_RGB))
     ap.add_argument("--type", default="car")
     ap.add_argument("--vehicles", type=int, default=60)
-    ap.add_argument("--duration", type=float, default=300, help="mission length in sim seconds")
-    ap.add_argument("--after-lock", type=float, default=0, help="end this many s after lock (0 = run to duration)")
-    ap.add_argument("--dt", type=float, default=0.1, help="sim tick in seconds")
-    ap.add_argument("--every", type=int, default=2, help="each drone runs perception every N ticks")
+    ap.add_argument("--twins", type=int, default=3, help="identical decoys (same model + color as the target)")
+    ap.add_argument("--no-evasive", action="store_true", help="target drives normally")
+    ap.add_argument("--no-plate", action="store_true", help="verify by appearance only (ablation)")
+    ap.add_argument("--no-intercept", action="store_true", help="disable junction interception (ablation)")
+    ap.add_argument("--radio-range", type=float, default=0, help="metres; 0 = unlimited")
+    ap.add_argument("--plate-range", type=float, default=18.0, help="max slant distance to read a plate (m)")
+    ap.add_argument("--duration", type=float, default=300)
+    ap.add_argument("--after-lock", type=float, default=0)
+    ap.add_argument("--dt", type=float, default=0.1)
+    ap.add_argument("--every", type=int, default=2)
     ap.add_argument("--bus", choices=["mqtt", "local"], default="mqtt")
-    ap.add_argument("--kill", default="", help="'tracker+20' (20 s after lock) or 'drone_2@60' (sim time)")
-    ap.add_argument("--battery", default="", help="comma list of start batteries, e.g. 40,100,100,100")
-    ap.add_argument("--drain", type=float, default=0.25, help="battery %% per second")
+    ap.add_argument("--kill", default="", help="'tracker+20' or 'drone_2@60'")
+    ap.add_argument("--battery", default="")
+    ap.add_argument("--drain", type=float, default=0.25)
+    ap.add_argument("--charge-rate", type=float, default=2.0)
     ap.add_argument("--speed", type=float, default=15.0)
     ap.add_argument("--det", default="det_B.pt")
     ap.add_argument("--attr", default="attr_best.pt")
@@ -70,82 +83,202 @@ def parse_args():
     return ap.parse_args()
 
 
+# ----------------------------------------------------------------------------- world helpers
+def make_plate(rng):
+    return f"{rng.randint(10, 99)}-{rng.randint(10000, 99999)}"
+
+
+def spawn_twins(client, world, tm, target, n, color_rgb):
+    lib = world.get_blueprint_library()
+    sps = world.get_map().get_spawn_points()
+    random.shuffle(sps)
+    out = []
+    for sp in sps:
+        if len(out) >= n:
+            break
+        bp = lib.find(target.type_id)
+        if bp.has_attribute("color"):
+            bp.set_attribute("color", ",".join(map(str, color_rgb)))
+        a = world.try_spawn_actor(bp, sp)
+        if a:
+            a.set_autopilot(True, tm.get_port())
+            out.append(a)
+    return out
+
+
+def tm_call(tm, name, *a):
+    try:
+        getattr(tm, name)(*a)
+    except Exception:
+        pass
+
+
+def set_target_driving(tm, target, evading):
+    tm_call(tm, "vehicle_percentage_speed_difference", target, -60 if evading else -30)
+    tm_call(tm, "ignore_lights_percentage", target, 100 if evading else 60)
+    tm_call(tm, "ignore_signs_percentage", target, 100)
+    tm_call(tm, "auto_lane_change", target, True)
+    tm_call(tm, "random_left_lanechange_percentage", target, 30 if evading else 10)
+    tm_call(tm, "random_right_lanechange_percentage", target, 30 if evading else 10)
+    tm_call(tm, "distance_to_leading_vehicle", target, 1.0 if evading else 2.5)
+
+
+def junction_centers(world):
+    centers = {}
+    for wp in world.get_map().generate_waypoints(6.0):
+        if wp.is_junction:
+            j = wp.get_junction()
+            if j.id not in centers:
+                loc = j.bounding_box.location
+                centers[j.id] = (float(loc.x), float(loc.y))
+    return list(centers.values())
+
+
+class PlateReader:
+    """Simulated close-range plate reader: returns the plate of the car inside a detection box,
+    only if that car is within plate_range metres of the drone camera (75 % read rate)."""
+    def __init__(self, world, plates, args, rng, ground_z):
+        self.world, self.plates, self.args, self.rng, self.gz = world, plates, args, rng, ground_z
+        self._locs, self._tick = {}, -1
+
+    def refresh(self, tick):
+        if tick != self._tick:
+            self._tick = tick
+            self._locs = {a.id: a.get_location() for a in self.world.get_actors(list(self.plates))}
+
+    def for_drone(self, pose):
+        def read(det):
+            x0, y0, x1, y1 = det["box"]
+            pw, ph = 0.2 * (x1 - x0) + 2, 0.2 * (y1 - y0) + 2
+            best = None
+            for aid, l in self._locs.items():
+                if math.hypot(l.x - pose[0], l.y - pose[1]) > 40:
+                    continue
+                uv = ground_to_pixel(l.x, l.y, pose, self.args.width, self.args.height, self.args.fov, l.z)
+                if uv and x0 - pw <= uv[0] <= x1 + pw and y0 - ph <= uv[1] <= y1 + ph:
+                    c = math.hypot(uv[0] - (x0 + x1) / 2, uv[1] - (y0 + y1) / 2)
+                    if best is None or c < best[0]:
+                        best = (c, aid, l)
+            if best is None:
+                return None
+            _, aid, l = best
+            slant = math.dist((pose[0], pose[1], pose[2]), (l.x, l.y, l.z))
+            return self.plates[aid] if slant <= self.args.plate_range and self.rng.random() < 0.75 else None
+        return read
+
+
 # ----------------------------------------------------------------------------- drawing
-def draw_tile(frame, agent, dets, thr, query, gt_uv, color):
+def draw_tile(frame, agent, dets, cfg, query, gt_marks, color):
     img = frame.copy()
     for d in dets:
         x0, y0, x1, y1 = d["box"]
         s = d["make"].get(query["make"], 0) * d["color"].get(query["color"], 0) * d["type"].get(query["type"], 0)
-        hit = s >= thr
+        hit = s >= cfg.thr
         cv2.rectangle(img, (x0, y0), (x1, y1), (0, 0, 255) if hit else (0, 190, 0), 3 if hit else 1)
         if hit:
             cv2.putText(img, f"{s:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-    if gt_uv is not None:
-        cv2.drawMarker(img, (int(gt_uv[0]), int(gt_uv[1])), (255, 0, 255), cv2.MARKER_CROSS, 22, 2)
+    for uv, col in gt_marks:
+        cv2.drawMarker(img, (int(uv[0]), int(uv[1])), col, cv2.MARKER_CROSS, 22, 2)
     if agent.state == "DEAD":
         img[:] = (img * 0.25).astype(np.uint8)
         cv2.putText(img, "LINK LOST", (img.shape[1] // 2 - 110, img.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3)
+    if agent.state == "CHARGING":
+        img[:] = (img * 0.35).astype(np.uint8)
+        cv2.putText(img, f"CHARGING {agent.battery:3.0f}%", (img.shape[1] // 2 - 150, img.shape[0] // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
+    sc = agent.scan
+    if sc is not None and agent.state in ("CONFIRM", "IDCHECK", "TRACK") and agent.t - sc.get("done_t", agent.t) < 5:
+        h, w = img.shape[:2]
+        cv2.rectangle(img, (20, h - 60), (w - 20, h - 20), (0, 0, 0), -1)
+        cv2.rectangle(img, (24, h - 56), (24 + int((w - 48) * sc["progress"]), h - 24), (0, 200, 255), -1)
+        res = sc.get("result")
+        txt = f"PLATE SCAN {int(sc['progress'] * 100):3d}%  {sc.get('plate') or '--'}"
+        col = (255, 255, 255)
+        if res:
+            txt += f"   {res}"
+            col = (0, 255, 0) if res == "MATCH" else (0, 0, 255)
+        cv2.putText(img, txt, (32, h - 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
     cv2.rectangle(img, (0, 0), (img.shape[1], 30), (0, 0, 0), -1)
-    cv2.putText(img, f"{agent.id}  {agent.state:9s} alt {agent.z:4.0f}m  bat {agent.battery:3.0f}%",
+    role = f"/{agent.role}" if agent.role else ""
+    cv2.putText(img, f"{agent.id} {agent.state}{role}  alt {agent.z:3.0f}m  bat {agent.battery:3.0f}%",
                 (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     return img
 
 
 class MapView:
-    def __init__(self, bounds, size=(560, 720)):
+    def __init__(self, bounds, size=(600, 760)):
         (self.x0, self.y0), (self.x1, self.y1) = bounds
         self.w, self.h = size
-        pad = 30
-        self.s = min((self.w - 2 * pad) / (self.y1 - self.y0), (self.h - 200 - 2 * pad) / (self.x1 - self.x0))
-        self.pad = pad
+        self.pad = 30
+        self.s = min((self.w - 2 * self.pad) / (self.y1 - self.y0), (self.h - 230 - 2 * self.pad) / (self.x1 - self.x0))
 
-    def px(self, x, y):                      # world x -> screen up, world y -> screen right
+    def px(self, x, y):
         u = int(self.pad + (y - self.y0) * self.s)
         v = int(self.pad + (self.x1 - x) * self.s)
-        return min(max(u, 4), self.w - 4), min(max(v, 4), self.h - 205)
+        return min(max(u, 4), self.w - 4), min(max(v, 4), self.h - 235)
 
-    def draw(self, agents, cells, cell_size, searched, cands, target_est, gt, events, t, show_gt, metrics):
+    def draw(self, agents, cfg, cells, searched, junctions, base, cands, target_est, gts, events, t, show_gt,
+             metrics, radio, query):
         img = np.full((self.h, self.w, 3), 25, np.uint8)
-        half = cell_size / 2
+        half = cfg.cell / 2
         for i, (cx, cy) in enumerate(cells):
             a, b = self.px(cx + half, cy - half), self.px(cx - half, cy + half)
-            cv2.rectangle(img, a, b, (70, 70, 70) if i in searched else (45, 45, 45), -1)
-            cv2.rectangle(img, a, b, (90, 90, 90), 1)
+            cv2.rectangle(img, a, b, (65, 65, 65) if i in searched else (42, 42, 42), -1)
+            cv2.rectangle(img, a, b, (85, 85, 85), 1)
+        for j in junctions:
+            cv2.circle(img, self.px(*j), 2, (110, 110, 110), -1)
+        # charging pads + ground station
+        bp = self.px(*base)
+        cv2.rectangle(img, (bp[0] - 6, bp[1] - 6), (bp[0] + 30, bp[1] + 6), (0, 200, 255), 1)
+        cv2.putText(img, "BASE", (bp[0] - 6, bp[1] + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1)
+        # radio links
+        if math.isfinite(radio):
+            nodes = [(base, None)] + [((a.x, a.y), a) for a in agents if a.state != "DEAD"]
+            for i in range(len(nodes)):
+                for k in range(i + 1, len(nodes)):
+                    if dist(nodes[i][0], nodes[k][0]) <= radio:
+                        cv2.line(img, self.px(*nodes[i][0]), self.px(*nodes[k][0]), (90, 140, 90), 1)
         for c in cands.values():
-            col = {"open": (0, 220, 255), "rejected": (120, 120, 120), "locked": (0, 0, 255)}.get(c["status"], (200, 200, 200))
+            col = {"open": (0, 220, 255), "rejected": (110, 110, 110), "locked": (0, 0, 255)}.get(c["status"], (200, 200, 200))
             cv2.circle(img, self.px(*c["pos"]), 7, col, 2)
-        if show_gt and gt:
-            cv2.drawMarker(img, self.px(*gt), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
+        if show_gt:
+            for kind, p in gts:
+                cv2.drawMarker(img, self.px(*p), (255, 0, 255) if kind == "target" else (160, 100, 160),
+                               cv2.MARKER_CROSS, 14 if kind == "target" else 9, 2 if kind == "target" else 1)
         if target_est:
-            cv2.circle(img, self.px(*target_est), 10, (0, 0, 255), -1)
-            cv2.putText(img, "TARGET", (self.px(*target_est)[0] + 12, self.px(*target_est)[1]),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+            cv2.circle(img, self.px(*target_est), 9, (0, 0, 255), -1)
+            cv2.putText(img, "TARGET", (self.px(*target_est)[0] + 11, self.px(*target_est)[1] + 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
         for a in agents:
             col = COLORS[a.idx % len(COLORS)] if a.state != "DEAD" else (90, 90, 90)
             p = self.px(a.x, a.y)
-            r = int(a.z / 1.2 * self.s / 2) if a.state not in ("DEAD", "LANDED") else 0
-            if r:
-                cv2.circle(img, p, r, col, 1)          # rough camera footprint
+            if a.state not in ("DEAD", "CHARGING"):
+                cv2.circle(img, p, max(2, int(a.z * self.s * 0.8)), col, 1)
+            if a.role == "intercept":
+                cv2.drawMarker(img, p, col, cv2.MARKER_DIAMOND, 16, 2)
             cv2.circle(img, p, 6, col, -1)
-            cv2.putText(img, f"{a.idx}:{STATE_SHORT.get(a.state, a.state)}", (p[0] + 8, p[1] - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
-        y = self.h - 190
-        cv2.putText(img, f"t = {t:6.1f} s   " + "   ".join(f"{k} {v}" for k, v in metrics.items()),
-                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            lab = f"{a.idx}:{SHORT.get(a.state, a.state)}" + ({"relay": " R", "intercept": " I"}.get(a.role, ""))
+            cv2.putText(img, lab, (p[0] + 8, p[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+        y = self.h - 222
+        cv2.putText(img, f"QUERY {query['color']} {query['make']} {query['type']}  plate {query.get('plate') or '-'}",
+                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (0, 200, 255), 1)
+        y += 20
+        cv2.putText(img, f"t={t:6.1f}s  " + "  ".join(f"{k} {v}" for k, v in metrics.items()),
+                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1)
         for e in events[-9:]:
             y += 19
-            cv2.putText(img, e, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+            cv2.putText(img, e[:78], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
         return img
 
 
 # ----------------------------------------------------------------------------- main
 def main():
     args = parse_args()
-    random.seed(args.seed)
-    np.random.seed(args.seed)
+    rng = random.Random(args.seed)
+    random.seed(args.seed); np.random.seed(args.seed)
     out = Path(args.out) if args.out else ROOT / "runs" / "swarm" / datetime.now().strftime("%Y%m%d_%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
-    query = {"make": args.make, "color": args.color, "type": args.type}
+    radio = args.radio_range if args.radio_range > 0 else math.inf
 
     attr = args.attr if Path(args.attr).exists() else str(ART / args.attr)
     perception = Perception(str(ART / args.det), attr, device="cuda")
@@ -160,46 +293,58 @@ def main():
     world.apply_settings(s)
     tm.set_synchronous_mode(True)
     tm.set_random_device_seed(args.seed)
-    dt = s.fixed_delta_seconds
+    dt = args.dt
 
-    # map, search grid, base
     sps = world.get_map().get_spawn_points()
     pts = np.array([[p.location.x, p.location.y] for p in sps])
     ground_z = float(np.median([p.location.z for p in sps])) - 0.5
     lo, hi = pts.min(0) - 10, pts.max(0) + 10
-    cfg = SwarmConfig(votes_needed=args.votes, speed=args.speed, battery_drain=args.drain, ground_z=ground_z,
-                      width=args.width, height=args.height, fov=args.fov)
+    cfg = SwarmConfig(votes_needed=args.votes, speed=args.speed, battery_drain=args.drain, charge_rate=args.charge_rate,
+                      ground_z=ground_z, width=args.width, height=args.height, fov=args.fov,
+                      plate_check=not args.no_plate, intercept=not args.no_intercept, radio_range=radio)
     cells = [(float(x), float(y)) for x in np.arange(lo[0] + cfg.cell / 2, hi[0], cfg.cell)
              for y in np.arange(lo[1] + cfg.cell / 2, hi[1], cfg.cell)]
     base = (float(lo[0]), float(lo[1]))
-    print(f"[map] {world.get_map().name}  grid {len(cells)} cells of {cfg.cell:.0f} m  base {base}  ground z {ground_z:.1f}")
+    junctions = junction_centers(world)
+    print(f"[map] {world.get_map().name}  {len(cells)} cells  {len(junctions)} junctions  base {base[0]:.0f},{base[1]:.0f}  "
+          f"radio {'unlimited' if not math.isfinite(radio) else f'{radio:.0f} m'}")
 
     bus = MqttBus() if args.bus == "mqtt" else LocalBus()
     batteries = [float(b) for b in args.battery.split(",")] if args.battery else [100.0] * args.drones
     batteries += [100.0] * (args.drones - len(batteries))
 
-    target, traffic, cams, writer = None, [], [], None
+    target, traffic, twins, cams, writer = None, [], [], [], None
     agents, ground = [], None
     ev_f = open(out / "events.jsonl", "w")
     try:
         args.alt = cfg.search_alt
         target, traffic = spawn_world(client, world, tm, args)
+        twins = spawn_twins(client, world, tm, target, args.twins, CHEN_RGB[args.color])
+        if not args.no_evasive:
+            set_target_driving(tm, target, evading=False)
+        plates = {aid: make_plate(rng) for aid in traffic + [a.id for a in twins] + [target.id]}
+        query = {"make": args.make, "color": args.color, "type": args.type, "plate": plates[target.id]}
+        reader = PlateReader(world, plates, args, rng, ground_z)
+        print(f"[target] {target.type_id} {args.color}, plate {plates[target.id]}  | twins: {len(twins)} "
+              f"({', '.join(plates[t.id] for t in twins)})  | evasive: {not args.no_evasive}")
+
         lib = world.get_blueprint_library()
         queues = []
         for i in range(args.drones):
             bp = lib.find("sensor.camera.rgb")
             bp.set_attribute("image_size_x", str(args.width)); bp.set_attribute("image_size_y", str(args.height))
             bp.set_attribute("fov", str(args.fov))
-            cam = world.spawn_actor(bp, carla.Transform(carla.Location(base[0], base[1], cfg.search_alt),
-                                                        carla.Rotation(pitch=-90)))
+            cam = world.spawn_actor(bp, carla.Transform(carla.Location(base[0], base[1], cfg.search_alt), carla.Rotation(pitch=-90)))
             q = queue.Queue(); cam.listen(q.put)
             cams.append(cam); queues.append(q)
-        ground = bus.client("ground")
-        agents = [DroneAgent(f"drone_{i}", i, bus.client(f"drone_{i}"), cfg, query, cells, base, batteries[i])
-                  for i in range(args.drones)]
-        print(f"[swarm] {args.drones} drones, votes {args.votes}, bus {args.bus}, query {query}")
+        for i in range(args.drones):
+            a = DroneAgent(f"drone_{i}", i, None, cfg, query, cells, base, batteries[i], junctions=junctions)
+            a.bus = RadioClient(bus.client(a.id), (lambda a=a: a.pos), radio)
+            agents.append(a)
+        ground = RadioClient(bus.client("ground"), lambda: base, radio, relay=False)
+        print(f"[swarm] {args.drones} drones | plate check {cfg.plate_check} | intercept {cfg.intercept} | bus {args.bus}")
 
-        for _ in range(40):                                   # let traffic get moving
+        for _ in range(40):
             f = world.tick()
             for q in queues:
                 while q.get(timeout=10).frame < f:
@@ -209,13 +354,18 @@ def main():
         t, tick, paused, show_gt = 0.0, 0, False, args.show_gt
         last_dets = [[] for _ in agents]
         frames = [np.zeros((args.height, args.width, 3), np.uint8) for _ in agents]
-        lat, events, msg_count = [], [], Counter()
+        lat, events, msg_count, hist = [], [], Counter(), {}
         cands, target_est, track_last = {}, None, None
-        m = {"tracker": None, "t_first_cand": None, "t_lock": None, "lock_correct": None, "lock_err_m": None,
-             "candidates": 0, "rejects": 0, "handoffs": 0, "killed": None}
-        locked_ticks = on_target_ticks = 0
+        m = {"t_lock": None, "lock_correct": None, "lock_err_m": None, "ground_aware_t": None,
+             "t_first_cand": None, "candidates": 0, "rejects": 0, "plate_rejects": 0, "losses": 0,
+             "reacquire_s": [], "evasions": 0, "killed": None, "tracker": None}
+        lost_at, evade_until = None, -1.0
+        locked_ticks = on_ticks = 0
         cxy = np.array(cells)
         view = MapView((cxy.min(0) - cfg.cell / 2, cxy.max(0) + cfg.cell / 2)) if not args.headless else None
+
+        def log(line):
+            events.append(line); print(line)
 
         while t < args.duration:
             if not args.headless:
@@ -233,22 +383,41 @@ def main():
                 a.think(t)
             for a, cam in zip(agents, cams):
                 x, y, z, yaw, pitch = a.move(dt)
-                cam.set_transform(carla.Transform(carla.Location(x, y, z), carla.Rotation(pitch=pitch, yaw=yaw)))
+                cam.set_transform(carla.Transform(carla.Location(x, y, max(z, 0.5)), carla.Rotation(pitch=pitch, yaw=yaw)))
             fid = world.tick()
             t += dt; tick += 1
+            tl = target.get_location(); gt = (tl.x, tl.y)
+            hist[round(t, 1)] = gt
+
+            # suspect notices a drone flying close and low -> drives evasively for 15 s
+            if not args.no_evasive:
+                close = any(a.state not in ("DEAD", "CHARGING") and math.dist((a.x, a.y, a.z), (tl.x, tl.y, tl.z)) < 22
+                            for a in agents)
+                if close and t > evade_until:
+                    m["evasions"] += 1
+                    log(f"{t:6.1f} !!! suspect noticed a drone - evading")
+                    set_target_driving(tm, target, evading=True)
+                    evade_until = t + 15
+                elif evade_until > 0 and t > evade_until and not close:
+                    set_target_driving(tm, target, evading=False)
+                    evade_until = -1.0
+
+            need_plates = any(a.state in ("CONFIRM", "IDCHECK") or (a.state == "TRACK" and a.reverify) for a in agents)
+            if need_plates:
+                reader.refresh(tick)
             for i, q in enumerate(queues):
                 img = q.get(timeout=10)
                 while img.frame < fid:
                     img = q.get(timeout=10)
-                if (tick + i) % args.every == 0 and agents[i].state not in ("DEAD", "LANDED"):
+                a = agents[i]
+                if (tick + i) % args.every == 0 and a.state not in ("DEAD", "CHARGING", "RTB"):
                     frames[i] = np.frombuffer(img.raw_data, np.uint8).reshape(img.height, img.width, 4)[:, :, :3].copy()
                     t0 = time.perf_counter()
                     last_dets[i] = perception(frames[i])
                     lat.append((time.perf_counter() - t0) * 1000)
-                    agents[i].perceive(t, last_dets[i])
+                    a.perceive(t, last_dets[i], reader.for_drone(a.pose()) if need_plates else None)
 
-            # ---- ground station: listens only, scores against ground truth
-            tl = target.get_location(); gt = (tl.x, tl.y)
+            # ---- ground station (listens only; within radio range of base or via relays)
             for msg in ground.receive():
                 msg_count[msg["type"]] += 1
                 ev_f.write(json.dumps(msg) + "\n")
@@ -261,30 +430,47 @@ def main():
                     cands[msg["cid"]]["pos"] = tuple(msg["pos"])
                 elif typ == "REJECT":
                     m["rejects"] += 1
-                    if msg["cid"] in cands:
+                    m["plate_rejects"] += bool(msg.get("plate"))
+                    if msg.get("cid") in cands:
                         cands[msg["cid"]]["status"] = "rejected"
-                elif typ == "LOCK" and m["t_lock"] is None:
-                    m["t_lock"] = round(msg["t"], 1)
-                    m["lock_err_m"] = round(dist(msg["pos"], gt), 1)
-                    m["lock_correct"] = m["lock_err_m"] < 8.0
-                    if msg["cid"] in cands:
-                        cands[msg["cid"]]["status"] = "locked"
+                elif typ == "LOCK" and msg.get("cid") in cands:
+                    cands[msg["cid"]]["status"] = "locked"
                 elif typ == "TRACK":
                     target_est, track_last = tuple(msg["pos"]), msg["t"]
-                    if msg["from"] != m.get("tracker"):
+                    if msg["from"] != m["tracker"]:
                         m["tracker"] = msg["from"]
-                        line = f"{msg['t']:6.1f} {msg['from']}: now TRACKING"
-                        events.append(line); print(line)
+                        log(f"{msg['t']:6.1f} {msg['from']}: now TRACKING")
+                    if lost_at is not None and dist(msg["pos"], gt) < 10:
+                        m["reacquire_s"].append(round(t - lost_at, 1)); lost_at = None
                 elif typ == "HANDOFF":
-                    m["handoffs"] += 1
-                if typ not in ("HEARTBEAT", "CLAIM", "CELL_DONE", "TRACK", "CAND_UPDATE"):
-                    extra = {k: v for k, v in msg.items() if k in ("cid", "tracker", "reason", "to", "confirmer")}
-                    line = f"{msg['t']:6.1f} {msg['from']}: {typ} {extra if extra else ''}"
-                    events.append(line); print(line)
+                    m["losses"] += 1
+                    lost_at = lost_at or t
+                if typ in ("LOCK", "TRACK") and m["ground_aware_t"] is None:
+                    m["ground_aware_t"] = round(t, 1)
+                    log(f"{t:6.1f} GROUND: target position received")
+                if typ not in QUIET:
+                    parts = []
+                    if msg.get("cid"): parts.append(msg["cid"].split("-")[-1])
+                    if typ == "AWARD": parts.append(f"{msg['kind']} -> {msg['winner']}")
+                    if typ == "LOCK": parts.append(f"tracker {msg['tracker']}")
+                    if msg.get("plate"): parts.append(f"plate {msg['plate']}")
+                    if typ == "REJECT" and msg.get("reason"): parts.append(f"({msg['reason'].replace('plate ', '').replace(' is not the target', ' != target')})")
+                    if typ == "HANDOFF": parts.append(msg.get("reason", ""))
+                    log(f"{msg['t']:6.1f} {msg['from']}: {typ} " + " ".join(parts))
+
+            # swarm-side lock time / correctness (from the agents, independent of the ground link)
+            if m["t_lock"] is None:
+                li = [a.lock_info for a in agents if getattr(a, "lock_info", None)]
+                if li:
+                    lt, lp = min(li)
+                    m["t_lock"] = round(lt, 1)
+                    m["lock_err_m"] = round(dist(lp, hist.get(round(lt, 1), gt)), 1)
+                    m["lock_correct"] = m["lock_err_m"] < 10.0
             if m["t_lock"] is not None:
                 locked_ticks += 1
-                if track_last is not None and t - track_last < 2.0 and target_est and dist(target_est, gt) < 8.0:
-                    on_target_ticks += 1
+                tr = next((a for a in agents if a.state == "TRACK"), None)
+                if tr and tr.target and t - tr.target.get("t", -1e9) < 2 and dist(tr.target["pos"], gt) < 8:
+                    on_ticks += 1
 
             # ---- failure injection
             if kill_spec and m["killed"] is None:
@@ -298,48 +484,60 @@ def main():
                 if victim:
                     victim.kill()
                     m["killed"] = f"{victim.id}@{t:.1f}"
-                    line = f"{t:6.1f} >>> {victim.id} destroyed (failure injection)"
-                    events.append(line); print(line)
+                    log(f"{t:6.1f} >>> {victim.id} destroyed (failure injection)")
 
             # ---- display
             if not args.headless and tick % args.every == 0:
+                twin_locs = [(tw.get_location().x, tw.get_location().y) for tw in twins]
                 tiles = []
                 for i, a in enumerate(agents):
-                    uv = ground_to_pixel(gt[0], gt[1], a.pose(), args.width, args.height, args.fov, ground_z) if show_gt else None
-                    if uv is not None and not (0 <= uv[0] < args.width and 0 <= uv[1] < args.height):
-                        uv = None
-                    tile = draw_tile(frames[i], a, last_dets[i], cfg.thr, query, uv, COLORS[i % len(COLORS)])
-                    tiles.append(cv2.resize(tile, (480, 360)))
+                    marks = []
+                    if show_gt:
+                        for p, col in [(gt, (255, 0, 255))] + [(tp, (160, 100, 160)) for tp in twin_locs]:
+                            uv = ground_to_pixel(p[0], p[1], a.pose(), args.width, args.height, args.fov, ground_z)
+                            if uv and 0 <= uv[0] < args.width and 0 <= uv[1] < args.height:
+                                marks.append((uv, col))
+                    tiles.append(cv2.resize(draw_tile(frames[i], a, last_dets[i], cfg, query, marks,
+                                                      COLORS[i % len(COLORS)]), (480, 360)))
                 while len(tiles) % 2 or len(tiles) < 4:
                     tiles.append(np.zeros((360, 480, 3), np.uint8))
                 grid = np.vstack([np.hstack(tiles[r:r + 2]) for r in range(0, len(tiles), 2)])
                 searched = set().union(*[a.searched for a in agents])
-                mv = view.draw(agents, cells, cfg.cell, searched, cands, target_est, gt, events, t, show_gt,
-                               {"lock": m["t_lock"], "cand": m["candidates"], "rej": m["rejects"]})
+                gts = [("target", gt)] + [("twin", p) for p in twin_locs]
+                mv = view.draw(agents, cfg, cells, searched, junctions, base, cands, target_est, gts, events, t,
+                               show_gt, {"lock": m["t_lock"], "cand": m["candidates"], "rej": m["rejects"],
+                                         "lost": m["losses"], "evade": m["evasions"]}, radio, query)
                 mv = cv2.resize(mv, (int(mv.shape[1] * grid.shape[0] / mv.shape[0]), grid.shape[0]))
                 screen = np.hstack([grid, mv])
                 cv2.imshow("SwarmScout mission", screen)
                 if args.record:
                     if writer is None:
                         writer = cv2.VideoWriter(str(out / "mission.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
-                                                 1 / (args.dt * args.every), (screen.shape[1], screen.shape[0]))
+                                                 1 / (dt * args.every), (screen.shape[1], screen.shape[0]))
                     writer.write(screen)
 
             if args.after_lock and m["t_lock"] is not None and t >= m["t_lock"] + args.after_lock:
                 break
 
         lat = np.array(lat) if lat else np.zeros(1)
-        summary = {**vars(args), **m, "t_end": round(t, 1),
-                   "track_on_target": round(on_target_ticks / locked_ticks, 3) if locked_ticks else None,
-                   "messages": dict(msg_count), "perception_ms_mean": round(float(lat.mean()), 1),
+        agent_stats = Counter()
+        for a in agents:
+            agent_stats.update(a.stats)
+        summary = {**{k: v for k, v in vars(args).items()}, **m, "t_end": round(t, 1),
+                   "track_on_target": round(on_ticks / locked_ticks, 3) if locked_ticks else None,
+                   "messages_heard_by_ground": dict(msg_count),
+                   "relayed_msgs": sum(a.bus.stats["relayed"] for a in agents),
+                   "agent_stats": dict(agent_stats),
+                   "perception_ms_mean": round(float(lat.mean()), 1),
                    "perception_ms_p95": round(float(np.percentile(lat, 95)), 1),
-                   "final_states": {a.id: a.state for a in agents}}
+                   "final_states": {a.id: a.state + (f"/{a.role}" if a.role else "") for a in agents},
+                   "target_plate": query["plate"]}
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
         print("\n===== mission summary =====")
-        for k in ("t_first_cand", "t_lock", "lock_correct", "lock_err_m", "candidates", "rejects", "handoffs",
-                  "killed", "track_on_target", "perception_ms_mean", "perception_ms_p95", "final_states"):
+        for k in ("t_first_cand", "t_lock", "lock_correct", "lock_err_m", "ground_aware_t", "candidates", "rejects",
+                  "plate_rejects", "losses", "reacquire_s", "evasions", "killed", "track_on_target", "relayed_msgs",
+                  "agent_stats", "perception_ms_mean", "perception_ms_p95", "final_states"):
             print(f"{k:20s} {summary[k]}")
-        print(f"messages             {sum(msg_count.values())} {dict(msg_count)}")
         print(f"saved to             {out}")
     finally:
         ev_f.close()
@@ -353,7 +551,7 @@ def main():
             ground.close()
         for c in cams:
             c.stop(); c.destroy()
-        ids = traffic + ([target.id] if target else [])
+        ids = traffic + [tw.id for tw in twins] + ([target.id] if target else [])
         client.apply_batch_sync([carla.command.DestroyActor(i) for i in ids], True)
         tm.set_synchronous_mode(False)
         world.apply_settings(old)
