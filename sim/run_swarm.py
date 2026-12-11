@@ -10,9 +10,16 @@ evasive driver, short-range radio and limited batteries. They talk only over (si
   python sim\\run_swarm.py --kill tracker+20                # destroy the tracker 20 s after lock
   python sim\\run_swarm.py --battery 100,100,100,40 --drain 0.6   # handoff + charging rotation
   python sim\\run_swarm.py --no-plate --twins 3             # ablation: appearance only
-  python sim\\run_swarm.py --headless --seed 3 --duration 240     # experiments
+  python sim\\run_swarm.py --headless --seed 3                     # experiments
+  python sim\\run_swarm.py --ideal                                  # no noise / loss / dropouts / threats
+  python sim\\run_swarm.py --multiprocess                           # each drone = separate process
 
-Keys: q quit, p pause, g toggle ground-truth markers.
+Mission rules: the tactical team needs a HANDOVER = a correct, live target position held for
+--handover s (gaps <= 3 s tolerated) before --deadline. FAIL if the deadline passes or the suspect
+leaves the district before the swarm locks on.
+
+Keys: q quit, p pause, g ground-truth markers, v cycle view (drones / chase / overview),
+      1-4 chase a drone, a auto-chase.
 Outputs in runs\\swarm\\<time>\\ : events.jsonl, summary.json, (mission.mp4)
 
 Agents never read ground truth. The runner uses it only (a) to simulate the close-range
@@ -38,7 +45,16 @@ sys.path.insert(0, str(ROOT))
 from agents.drone_agent import DroneAgent, SwarmConfig  # noqa: E402
 from agents.geometry import dist, ground_to_pixel  # noqa: E402
 from comms.protocol import LocalBus, MqttBus, RadioClient  # noqa: E402
-from drone_live import ART, CHEN_RGB, Perception, spawn_world  # noqa: E402
+from spectator import Director  # noqa: E402
+
+ART = CHEN_RGB = Perception = spawn_world = None
+
+
+def _load_heavy():
+    """Import torch / models only in the simulator process (drone processes must stay light)."""
+    global ART, CHEN_RGB, Perception, spawn_world
+    import drone_live as dl
+    ART, CHEN_RGB, Perception, spawn_world = dl.ART, dl.CHEN_RGB, dl.Perception, dl.spawn_world
 
 COLORS = [(255, 160, 0), (0, 200, 255), (60, 220, 60), (220, 80, 255), (255, 255, 0), (0, 128, 255)]
 SHORT = {"SEARCH": "SRCH", "VERIFY": "VRFY", "CONFIRM": "SCAN", "TRACK": "TRACK", "OVERWATCH": "OVWT",
@@ -65,6 +81,8 @@ def parse_args():
     ap.add_argument("--dt", type=float, default=0.1)
     ap.add_argument("--every", type=int, default=2)
     ap.add_argument("--bus", choices=["mqtt", "local"], default="mqtt")
+    ap.add_argument("--multiprocess", action="store_true",
+                    help="run every drone as its own OS process (talks to peers only over MQTT)")
     ap.add_argument("--kill", default="", help="'tracker+20' or 'drone_2@60'")
     ap.add_argument("--battery", default="")
     ap.add_argument("--drain", type=float, default=0.25)
@@ -75,12 +93,35 @@ def parse_args():
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--show-gt", action="store_true")
+    ap.add_argument("--no-spectator", action="store_true", help="disable the director's camera (saves GPU)")
+    ap.add_argument("--view", choices=["DRONES", "CHASE", "OVERVIEW"], default="DRONES", help="starting view")
     ap.add_argument("--out", default="")
     ap.add_argument("--seed", type=int, default=7)
+    # mission rules
+    ap.add_argument("--deadline", type=float, default=360, help="s to achieve the handover")
+    ap.add_argument("--handover", type=float, default=60, help="s of continuous correct track needed")
+    ap.add_argument("--district-margin", type=float, default=15, help="m the district is inset from the map edge")
+    ap.add_argument("--keep-running", action="store_true", help="don't stop at SUCCESS / FAIL")
+    # realism
+    ap.add_argument("--ideal", action="store_true", help="turn off all noise, loss, dropouts and threats")
+    ap.add_argument("--gps-noise", type=float, default=2.0, help="m (std) GPS error per drone")
+    ap.add_argument("--pkt-loss", type=float, default=0.10)
+    ap.add_argument("--delay", type=float, nargs=2, default=[0.2, 1.0], help="radio delay range in s")
+    ap.add_argument("--dropout-rate", type=float, default=0.5, help="camera dropouts per drone per minute")
+    ap.add_argument("--shoot-rate", type=float, default=0.03, help="per-second chance a low, close drone is brought down")
+    ap.add_argument("--no-escalate", action="store_true", help="suspect does not get more aggressive over time")
+    ap.add_argument("--weather-start", default="ClearNoon")
+    ap.add_argument("--weather-end", default="HardRainSunset")
+    ap.add_argument("--weather-at", type=float, default=150, help="s when the weather starts changing (<0 = never)")
+    ap.add_argument("--weather-ramp", type=float, default=40)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--fov", type=float, default=90.0)
-    return ap.parse_args()
+    a = ap.parse_args()
+    if a.ideal:
+        a.gps_noise, a.pkt_loss, a.delay, a.dropout_rate, a.shoot_rate = 0.0, 0.0, [0.0, 0.0], 0.0, 0.0
+        a.weather_at, a.no_escalate = -1, True
+    return a
 
 
 # ----------------------------------------------------------------------------- world helpers
@@ -113,13 +154,28 @@ def tm_call(tm, name, *a):
         pass
 
 
-def set_target_driving(tm, target, evading):
-    tm_call(tm, "vehicle_percentage_speed_difference", target, -60 if evading else -30)
+WEATHER_FIELDS = ("cloudiness", "precipitation", "precipitation_deposits", "wind_intensity", "sun_azimuth_angle",
+                  "sun_altitude_angle", "fog_density", "fog_distance", "wetness")
+
+
+def blend_weather(a, b, f):
+    w = carla.WeatherParameters()
+    for k in WEATHER_FIELDS:
+        if hasattr(a, k) and hasattr(b, k):
+            setattr(w, k, (1 - f) * getattr(a, k) + f * getattr(b, k))
+    return w
+
+
+def set_target_driving(tm, target, evading, level=0.0):
+    """level 0..1 = escalation over the mission (faster, more lane changes)."""
+    base = -30 - 20 * level
+    tm_call(tm, "vehicle_percentage_speed_difference", target, base - 30 if evading else base)
     tm_call(tm, "ignore_lights_percentage", target, 100 if evading else 60)
     tm_call(tm, "ignore_signs_percentage", target, 100)
     tm_call(tm, "auto_lane_change", target, True)
-    tm_call(tm, "random_left_lanechange_percentage", target, 30 if evading else 10)
-    tm_call(tm, "random_right_lanechange_percentage", target, 30 if evading else 10)
+    lc = (30 if evading else 10) + 20 * level
+    tm_call(tm, "random_left_lanechange_percentage", target, lc)
+    tm_call(tm, "random_right_lanechange_percentage", target, lc)
     tm_call(tm, "distance_to_leading_vehicle", target, 1.0 if evading else 2.5)
 
 
@@ -168,7 +224,7 @@ class PlateReader:
 
 
 # ----------------------------------------------------------------------------- drawing
-def draw_tile(frame, agent, dets, cfg, query, gt_marks, color):
+def draw_tile(frame, agent, dets, cfg, query, gt_marks, color, dropout=False, dead_reason=""):
     img = frame.copy()
     for d in dets:
         x0, y0, x1, y1 = d["box"]
@@ -179,9 +235,12 @@ def draw_tile(frame, agent, dets, cfg, query, gt_marks, color):
             cv2.putText(img, f"{s:.2f}", (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
     for uv, col in gt_marks:
         cv2.drawMarker(img, (int(uv[0]), int(uv[1])), col, cv2.MARKER_CROSS, 22, 2)
+    if dropout and agent.state != "DEAD":
+        img[:] = 0
+        cv2.putText(img, "NO SIGNAL", (img.shape[1] // 2 - 115, img.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 165, 255), 3)
     if agent.state == "DEAD":
         img[:] = (img * 0.25).astype(np.uint8)
-        cv2.putText(img, "LINK LOST", (img.shape[1] // 2 - 110, img.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3)
+        cv2.putText(img, dead_reason or "LINK LOST", (40, img.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 0, 255), 3)
     if agent.state == "CHARGING":
         img[:] = (img * 0.35).astype(np.uint8)
         cv2.putText(img, f"CHARGING {agent.battery:3.0f}%", (img.shape[1] // 2 - 150, img.shape[0] // 2),
@@ -218,11 +277,11 @@ class MapView:
         return min(max(u, 4), self.w - 4), min(max(v, 4), self.h - 235)
 
     def draw(self, agents, cfg, cells, searched, junctions, base, cands, target_est, gts, events, t, show_gt,
-             metrics, radio, query):
+             metrics, radio, query, mission):
         img = np.full((self.h, self.w, 3), 25, np.uint8)
-        half = cfg.cell / 2
+        hx, hy = mission["cell_size"][0] / 2, mission["cell_size"][1] / 2
         for i, (cx, cy) in enumerate(cells):
-            a, b = self.px(cx + half, cy - half), self.px(cx - half, cy + half)
+            a, b = self.px(cx + hx, cy - hy), self.px(cx - hx, cy + hy)
             cv2.rectangle(img, a, b, (65, 65, 65) if i in searched else (42, 42, 42), -1)
             cv2.rectangle(img, a, b, (85, 85, 85), 1)
         for j in junctions:
@@ -259,6 +318,23 @@ class MapView:
             cv2.circle(img, p, 6, col, -1)
             lab = f"{a.idx}:{SHORT.get(a.state, a.state)}" + ({"relay": " R", "intercept": " I"}.get(a.role, ""))
             cv2.putText(img, lab, (p[0] + 8, p[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+        (dx0, dy0), (dx1, dy1) = mission["district"]
+        cv2.rectangle(img, self.px(dx1, dy0), self.px(dx0, dy1), (0, 140, 255), 1)
+        left = max(0.0, mission["deadline"] - t)
+        clock = f"T-{int(left // 60):02d}:{int(left % 60):02d}"
+        cv2.putText(img, clock, (self.w - 150, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                    (0, 0, 255) if left < 60 else (255, 255, 255), 2)
+        hb = min(1.0, mission["streak"] / mission["handover"])
+        cv2.rectangle(img, (self.w - 150, 32), (self.w - 10, 44), (80, 80, 80), 1)
+        cv2.rectangle(img, (self.w - 149, 33), (self.w - 149 + int(138 * hb), 43), (0, 200, 0), -1)
+        cv2.putText(img, "handover", (self.w - 150, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (180, 180, 180), 1)
+        cv2.putText(img, mission["weather"], (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 255), 1)
+        if mission["outcome"]:
+            res, why = mission["outcome"]
+            col = (0, 200, 0) if res == "SUCCESS" else (0, 0, 255)
+            cv2.rectangle(img, (20, self.h // 2 - 70), (self.w - 20, self.h // 2 - 10), (0, 0, 0), -1)
+            cv2.putText(img, f"MISSION {res}", (35, self.h // 2 - 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, col, 3)
+            cv2.putText(img, why, (35, self.h // 2 - 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1)
         y = self.h - 222
         cv2.putText(img, f"QUERY {query['color']} {query['make']} {query['type']}  plate {query.get('plate') or '-'}",
                     (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (0, 200, 255), 1)
@@ -273,6 +349,7 @@ class MapView:
 
 # ----------------------------------------------------------------------------- main
 def main():
+    _load_heavy()
     args = parse_args()
     rng = random.Random(args.seed)
     random.seed(args.seed); np.random.seed(args.seed)
@@ -299,26 +376,40 @@ def main():
     pts = np.array([[p.location.x, p.location.y] for p in sps])
     ground_z = float(np.median([p.location.z for p in sps])) - 0.5
     lo, hi = pts.min(0) - 10, pts.max(0) + 10
+    dlo, dhi = lo + args.district_margin, hi - args.district_margin       # the search district
     cfg = SwarmConfig(votes_needed=args.votes, speed=args.speed, battery_drain=args.drain, charge_rate=args.charge_rate,
                       ground_z=ground_z, width=args.width, height=args.height, fov=args.fov,
-                      plate_check=not args.no_plate, intercept=not args.no_intercept, radio_range=radio)
-    cells = [(float(x), float(y)) for x in np.arange(lo[0] + cfg.cell / 2, hi[0], cfg.cell)
-             for y in np.arange(lo[1] + cfg.cell / 2, hi[1], cfg.cell)]
+                      plate_check=not args.no_plate, intercept=not args.no_intercept, radio_range=radio,
+                      gps_sigma=args.gps_noise, auction_window=0.6 + 2 * args.delay[1])
+    # tile the district EXACTLY: n cells per axis, each <= cfg.cell (fits the 80 x 60 m camera footprint at 40 m)
+    nx = max(1, math.ceil((dhi[0] - dlo[0]) / cfg.cell))
+    ny = max(1, math.ceil((dhi[1] - dlo[1]) / cfg.cell))
+    csize = ((dhi[0] - dlo[0]) / nx, (dhi[1] - dlo[1]) / ny)
+    cells = [(float(dlo[0] + csize[0] * (i + 0.5)), float(dlo[1] + csize[1] * (j + 0.5)))
+             for i in range(nx) for j in range(ny)]
+    in_district = lambda p: dlo[0] <= p[0] <= dhi[0] and dlo[1] <= p[1] <= dhi[1]
     base = (float(lo[0]), float(lo[1]))
     junctions = junction_centers(world)
-    print(f"[map] {world.get_map().name}  {len(cells)} cells  {len(junctions)} junctions  base {base[0]:.0f},{base[1]:.0f}  "
+    print(f"[map] {world.get_map().name}  {len(cells)} cells ({nx}x{ny}, {csize[0]:.0f}x{csize[1]:.0f} m)  {len(junctions)} junctions  base {base[0]:.0f},{base[1]:.0f}  "
           f"radio {'unlimited' if not math.isfinite(radio) else f'{radio:.0f} m'}")
 
     bus = MqttBus() if args.bus == "mqtt" else LocalBus()
+    clock = [0.0]
     batteries = [float(b) for b in args.battery.split(",")] if args.battery else [100.0] * args.drones
     batteries += [100.0] * (args.drones - len(batteries))
 
     target, traffic, twins, cams, writer = None, [], [], [], None
+    spec_cam = None
     agents, ground = [], None
     ev_f = open(out / "events.jsonl", "w")
+    log_f = open(out / "log.txt", "w")                        # human-readable timeline (used by make_demo.py)
     try:
         args.alt = cfg.search_alt
         target, traffic = spawn_world(client, world, tm, args)
+        inside = [sp for sp in sps if in_district((sp.location.x, sp.location.y))
+                  and dist((sp.location.x, sp.location.y), (dlo[0], dlo[1])) > 80]
+        if inside:                                            # start the suspect inside the district
+            target.set_transform(random.choice(inside))
         twins = spawn_twins(client, world, tm, target, args.twins, CHEN_RGB[args.color])
         if not args.no_evasive:
             set_target_driving(tm, target, evading=False)
@@ -337,11 +428,46 @@ def main():
             cam = world.spawn_actor(bp, carla.Transform(carla.Location(base[0], base[1], cfg.search_alt), carla.Rotation(pitch=-90)))
             q = queue.Queue(); cam.listen(q.put)
             cams.append(cam); queues.append(q)
+        director, spec_cam, spec_q, spec_frame = None, None, None, None
+        if not args.headless and not args.no_spectator:
+            director = Director(960, 720, 80.0, (dlo, dhi), base, ground_z)
+            director.view = args.view
+            sbp = lib.find("sensor.camera.rgb")
+            sbp.set_attribute("image_size_x", "960"); sbp.set_attribute("image_size_y", "720")
+            sbp.set_attribute("fov", "80")
+            if sbp.has_attribute("sensor_tick"):
+                sbp.set_attribute("sensor_tick", str(dt * args.every))     # render it only as often as we display
+            spec_cam = world.spawn_actor(sbp, carla.Transform(carla.Location(base[0], base[1], 120), carla.Rotation(pitch=-60)))
+            spec_q = queue.Queue(); spec_cam.listen(spec_q.put)
+            spec_frame = np.zeros((720, 960, 3), np.uint8)
         for i in range(args.drones):
             a = DroneAgent(f"drone_{i}", i, None, cfg, query, cells, base, batteries[i], junctions=junctions)
-            a.bus = RadioClient(bus.client(a.id), (lambda a=a: a.pos), radio)
+            a.bus = RadioClient(bus.client(a.id), (lambda a=a: a.true_pose()[:2]), radio, loss=args.pkt_loss,
+                                delay=tuple(args.delay), now_fn=lambda: clock[0], seed=args.seed)
             agents.append(a)
-        ground = RadioClient(bus.client("ground"), lambda: base, radio, relay=False)
+        if args.multiprocess:
+            import dataclasses
+            import multiprocessing as mp
+            from drone_proc import ProcAgent
+            if args.bus != "mqtt":
+                raise SystemExit("--multiprocess needs the MQTT broker (drop --bus local)")
+            for a in agents:                                   # in-process drafts -> real processes
+                a.bus.close()
+            ctx = mp.get_context("spawn")
+            specs = [{"id": f"drone_{i}", "idx": i, "cfg": dataclasses.asdict(cfg), "query": query,
+                      "cells": cells, "base": base, "battery": batteries[i], "junctions": junctions,
+                      "radio_range": None if not math.isfinite(radio) else radio, "loss": args.pkt_loss,
+                      "delay": list(args.delay), "seed": args.seed, "mqtt_host": "localhost", "mqtt_port": 1883}
+                     for i in range(args.drones)]
+            agents = [ProcAgent(sp, ctx) for sp in specs]
+            print(f"[swarm] {len(agents)} drone processes started: " + ", ".join(str(a.proc.pid) for a in agents))
+        pending_obs = [None] * len(agents)
+        ground = RadioClient(bus.client("ground"), lambda: base, radio, relay=False, loss=args.pkt_loss,
+                             delay=tuple(args.delay), now_fn=lambda: clock[0], seed=args.seed)
+        w0 = getattr(carla.WeatherParameters, args.weather_start, None)
+        w1 = getattr(carla.WeatherParameters, args.weather_end, None)
+        if w0 is not None:
+            world.set_weather(w0)
         print(f"[swarm] {args.drones} drones | plate check {cfg.plate_check} | intercept {cfg.intercept} | bus {args.bus}")
 
         for _ in range(40):
@@ -360,12 +486,18 @@ def main():
              "t_first_cand": None, "candidates": 0, "rejects": 0, "plate_rejects": 0, "losses": 0,
              "reacquire_s": [], "evasions": 0, "killed": None, "tracker": None}
         lost_at, evade_until = None, -1.0
+        drop_until, dead_reason = [0.0] * len(agents), {}
+        ground_track, streak, gap, outside_t = None, 0.0, 0.0, 0.0
+        m.update(outcome=None, outcome_t=None, drones_shot=0, dropouts=0, weather=args.weather_start)
+        mission = {"district": (dlo, dhi), "cell_size": csize, "deadline": args.deadline, "handover": args.handover, "streak": 0.0,
+                   "outcome": None, "weather": args.weather_start}
         locked_ticks = on_ticks = 0
-        cxy = np.array(cells)
-        view = MapView((cxy.min(0) - cfg.cell / 2, cxy.max(0) + cfg.cell / 2)) if not args.headless else None
+        end_at = math.inf
+        view = MapView((lo, hi)) if not args.headless else None
 
         def log(line):
             events.append(line); print(line)
+            log_f.write(line + "\n"); log_f.flush()
 
         while t < args.duration:
             if not args.headless:
@@ -376,31 +508,89 @@ def main():
                     paused = not paused
                 if k == ord("g"):
                     show_gt = not show_gt
+                if director is not None and k != 255:
+                    director.key(k, len(agents))
                 if paused:
                     time.sleep(0.03); continue
 
-            for a in agents:
-                a.think(t)
+            clock[0] = t
+            if args.multiprocess:
+                for i, a in enumerate(agents):                     # all drones think in parallel...
+                    a.send_step(t, dt, pending_obs[i])
+                    pending_obs[i] = None
+                for a in agents:                                    # ...then the simulator waits for all
+                    a.collect()
+            else:
+                for a in agents:
+                    a.think(t)
+                for a in agents:
+                    a.move(dt)
             for a, cam in zip(agents, cams):
-                x, y, z, yaw, pitch = a.move(dt)
+                x, y, z, yaw, pitch = a.true_pose()                # the camera is where the drone REALLY is
                 cam.set_transform(carla.Transform(carla.Location(x, y, max(z, 0.5)), carla.Rotation(pitch=pitch, yaw=yaw)))
+            if director is not None and director.view != "DRONES":
+                sx, sy, sz, syaw, spitch = director.update(agents, target_est, t)
+                spec_cam.set_transform(carla.Transform(carla.Location(sx, sy, sz), carla.Rotation(pitch=spitch, yaw=syaw)))
             fid = world.tick()
             t += dt; tick += 1
-            tl = target.get_location(); gt = (tl.x, tl.y)
+            if spec_q is not None:
+                latest = None
+                while True:                                     # non-blocking: keep the newest frame
+                    try:
+                        latest = spec_q.get_nowait()
+                    except queue.Empty:
+                        break
+                if latest is not None and director.view != "DRONES":
+                    spec_frame = np.frombuffer(latest.raw_data, np.uint8).reshape(latest.height, latest.width, 4)[:, :, :3].copy()
+                    if spec_frame.shape[:2] != (720, 960):
+                        spec_frame = cv2.resize(spec_frame, (960, 720))
+            try:
+                tl = target.get_location(); gt = (tl.x, tl.y)
+            except RuntimeError:                               # CARLA removed the car (crash / fell off map)
+                m["outcome"], m["outcome_t"] = "ABORTED", round(t, 1)
+                log(f"{t:6.1f} ##### MISSION ABORTED: the target vehicle was removed by the simulator")
+                target = None
+                break
             hist[round(t, 1)] = gt
+            level = 0.0 if args.no_escalate else min(1.0, t / args.deadline)
+
+            # C3: weather changes mid-mission
+            if w0 is not None and w1 is not None and args.weather_at >= 0 and t >= args.weather_at:
+                f = min(1.0, (t - args.weather_at) / max(args.weather_ramp, 1e-3))
+                if tick % 10 == 0 or f >= 1.0 and mission["weather"] != args.weather_end:
+                    world.set_weather(blend_weather(w0, w1, f))
+                    label = args.weather_end if f >= 1.0 else f"{args.weather_start} -> {args.weather_end} {int(f * 100)}%"
+                    if f >= 1.0 and mission["weather"] != args.weather_end:
+                        log(f"{t:6.1f} weather is now {args.weather_end}")
+                    mission["weather"] = m["weather"] = label
+
+            # A2: the suspect tries to bring down drones that come in low and close
+            if args.shoot_rate > 0:
+                for a in agents:
+                    if a.state in ("DEAD", "CHARGING"):
+                        continue
+                    tx, ty, tz = a.true_pose()[:3]
+                    if tz < 15 and math.hypot(tx - tl.x, ty - tl.y) < 20 and rng.random() < 1 - math.exp(-args.shoot_rate * dt):
+                        a.kill()
+                        dead_reason[a.id] = "SHOT DOWN"
+                        m["drones_shot"] += 1
+                        log(f"{t:6.1f} XXX {a.id} brought down by the suspect")
 
             # suspect notices a drone flying close and low -> drives evasively for 15 s
             if not args.no_evasive:
-                close = any(a.state not in ("DEAD", "CHARGING") and math.dist((a.x, a.y, a.z), (tl.x, tl.y, tl.z)) < 22
+                notice = 22 + 10 * level
+                close = any(a.state not in ("DEAD", "CHARGING") and math.dist(a.true_pose()[:3], (tl.x, tl.y, tl.z)) < notice
                             for a in agents)
                 if close and t > evade_until:
                     m["evasions"] += 1
                     log(f"{t:6.1f} !!! suspect noticed a drone - evading")
-                    set_target_driving(tm, target, evading=True)
+                    set_target_driving(tm, target, evading=True, level=level)
                     evade_until = t + 15
                 elif evade_until > 0 and t > evade_until and not close:
-                    set_target_driving(tm, target, evading=False)
+                    set_target_driving(tm, target, evading=False, level=level)
                     evade_until = -1.0
+                elif tick % 300 == 0 and evade_until < 0:
+                    set_target_driving(tm, target, evading=False, level=level)     # escalation over time
 
             need_plates = any(a.state in ("CONFIRM", "IDCHECK") or (a.state == "TRACK" and a.reverify) for a in agents)
             if need_plates:
@@ -410,12 +600,25 @@ def main():
                 while img.frame < fid:
                     img = q.get(timeout=10)
                 a = agents[i]
+                if args.dropout_rate > 0 and t > drop_until[i] and a.state != "DEAD" \
+                        and rng.random() < args.dropout_rate / 60 * dt:
+                    drop_until[i] = t + rng.uniform(1, 3)            # C4: camera dropout
+                    m["dropouts"] += 1
+                if t < drop_until[i]:
+                    last_dets[i] = []
+                    continue
                 if (tick + i) % args.every == 0 and a.state not in ("DEAD", "CHARGING", "RTB"):
                     frames[i] = np.frombuffer(img.raw_data, np.uint8).reshape(img.height, img.width, 4)[:, :, :3].copy()
                     t0 = time.perf_counter()
                     last_dets[i] = perception(frames[i])
                     lat.append((time.perf_counter() - t0) * 1000)
-                    a.perceive(t, last_dets[i], reader.for_drone(a.pose()) if need_plates else None)
+                    if args.multiprocess:                           # send the drone only its own sensor data
+                        wants = a.state in ("CONFIRM", "IDCHECK") or (a.state == "TRACK" and a.reverify)
+                        rd = reader.for_drone(a.true_pose()) if (need_plates and wants) else None
+                        pending_obs[i] = {"t": t, "dets": [dict(d, plate_read=rd(d) if rd else None)
+                                                           for d in last_dets[i]]}
+                    else:
+                        a.perceive(t, last_dets[i], reader.for_drone(a.true_pose()) if need_plates else None)
 
             # ---- ground station (listens only; within radio range of base or via relays)
             for msg in ground.receive():
@@ -435,7 +638,8 @@ def main():
                         cands[msg["cid"]]["status"] = "rejected"
                 elif typ == "LOCK" and msg.get("cid") in cands:
                     cands[msg["cid"]]["status"] = "locked"
-                elif typ == "TRACK":
+                elif typ == "TRACK" and (ground_track is None or msg["t"] >= ground_track[1]):
+                    ground_track = (tuple(msg["pos"]), msg["t"], tuple(msg.get("vel", (0, 0))))
                     target_est, track_last = tuple(msg["pos"]), msg["t"]
                     if msg["from"] != m["tracker"]:
                         m["tracker"] = msg["from"]
@@ -472,6 +676,33 @@ def main():
                 if tr and tr.target and t - tr.target.get("t", -1e9) < 2 and dist(tr.target["pos"], gt) < 8:
                     on_ticks += 1
 
+            # ---- mission outcome (judged against ground truth, from the GROUND STATION's picture)
+            est = None
+            if ground_track and t - ground_track[1] < 2:
+                age = t - ground_track[1]
+                est = (ground_track[0][0] + ground_track[2][0] * age, ground_track[0][1] + ground_track[2][1] * age)
+                target_est = est
+            good = est is not None and dist(est, gt) < 10
+            gap = 0.0 if good else gap + dt
+            streak = streak + dt if gap <= 3.0 else 0.0
+            mission["streak"] = streak
+            outside_t = outside_t + dt if (m["t_lock"] is None and not in_district(gt)) else 0.0
+            if m["outcome"] is None:
+                if streak >= args.handover:
+                    m["outcome"], m["outcome_t"] = "SUCCESS", round(t, 1)
+                    mission["outcome"] = ("SUCCESS", f"handover to tactical team at t={t:.0f}s")
+                elif t >= args.deadline:
+                    m["outcome"], m["outcome_t"] = "FAIL", round(t, 1)
+                    mission["outcome"] = ("FAIL", "deadline passed without a handover")
+                elif outside_t > 15.0:
+                    m["outcome"], m["outcome_t"] = "FAIL", round(t, 1)
+                    mission["outcome"] = ("FAIL", "suspect escaped the district before lock")
+                if m["outcome"]:
+                    log(f"{t:6.1f} ##### MISSION {m['outcome']}: {mission['outcome'][1]}")
+                    end_at = t + 5.0
+            if m["outcome"] and not args.keep_running and t >= end_at:
+                break
+
             # ---- failure injection
             if kill_spec and m["killed"] is None:
                 victim = None
@@ -483,30 +714,48 @@ def main():
                         victim = next((a for a in agents if a.id == name), None)
                 if victim:
                     victim.kill()
+                    dead_reason[victim.id] = "LINK LOST"
                     m["killed"] = f"{victim.id}@{t:.1f}"
                     log(f"{t:6.1f} >>> {victim.id} destroyed (failure injection)")
 
             # ---- display
             if not args.headless and tick % args.every == 0:
-                twin_locs = [(tw.get_location().x, tw.get_location().y) for tw in twins]
+                twin_locs = []
+                for tw in twins:
+                    try:
+                        twin_locs.append((tw.get_location().x, tw.get_location().y))
+                    except RuntimeError:
+                        pass                                    # twin removed by the simulator
                 tiles = []
                 for i, a in enumerate(agents):
                     marks = []
                     if show_gt:
                         for p, col in [(gt, (255, 0, 255))] + [(tp, (160, 100, 160)) for tp in twin_locs]:
-                            uv = ground_to_pixel(p[0], p[1], a.pose(), args.width, args.height, args.fov, ground_z)
+                            uv = ground_to_pixel(p[0], p[1], a.true_pose(), args.width, args.height, args.fov, ground_z)
                             if uv and 0 <= uv[0] < args.width and 0 <= uv[1] < args.height:
                                 marks.append((uv, col))
                     tiles.append(cv2.resize(draw_tile(frames[i], a, last_dets[i], cfg, query, marks,
-                                                      COLORS[i % len(COLORS)]), (480, 360)))
+                                                      COLORS[i % len(COLORS)], dropout=t < drop_until[i],
+                                                      dead_reason=dead_reason.get(a.id, "")), (480, 360)))
                 while len(tiles) % 2 or len(tiles) < 4:
                     tiles.append(np.zeros((360, 480, 3), np.uint8))
                 grid = np.vstack([np.hstack(tiles[r:r + 2]) for r in range(0, len(tiles), 2)])
+                if director is not None and director.view != "DRONES":
+                    scan_targets = {a.id: a.scan_target() for a in agents if a.scan_target()}
+                    spec = director.draw(spec_frame, agents, [COLORS[i % len(COLORS)] for i in range(len(agents))],
+                                         cfg, args, target_est,
+                                         [("target", gt)] + [("twin", p) for p in twin_locs], radio, show_gt,
+                                         m["tracker"], scan_targets)
+                    inset = [cv2.resize(tl_, (240, 180)) for tl_ in tiles[:4]]
+                    spec[720 - 180:, :] = np.hstack(inset)          # picture-in-picture: the 4 drone cameras
+                    grid = director.hud(spec, agents)
+                elif director is not None:
+                    director.hud(grid, agents)
                 searched = set().union(*[a.searched for a in agents])
                 gts = [("target", gt)] + [("twin", p) for p in twin_locs]
                 mv = view.draw(agents, cfg, cells, searched, junctions, base, cands, target_est, gts, events, t,
                                show_gt, {"lock": m["t_lock"], "cand": m["candidates"], "rej": m["rejects"],
-                                         "lost": m["losses"], "evade": m["evasions"]}, radio, query)
+                                         "lost": m["losses"], "shot": m["drones_shot"]}, radio, query, mission)
                 mv = cv2.resize(mv, (int(mv.shape[1] * grid.shape[0] / mv.shape[0]), grid.shape[0]))
                 screen = np.hstack([grid, mv])
                 cv2.imshow("SwarmScout mission", screen)
@@ -534,22 +783,25 @@ def main():
                    "target_plate": query["plate"]}
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
         print("\n===== mission summary =====")
-        for k in ("t_first_cand", "t_lock", "lock_correct", "lock_err_m", "ground_aware_t", "candidates", "rejects",
+        for k in ("outcome", "outcome_t", "drones_shot", "dropouts", "weather", "t_first_cand", "t_lock", "lock_correct", "lock_err_m", "ground_aware_t", "candidates", "rejects",
                   "plate_rejects", "losses", "reacquire_s", "evasions", "killed", "track_on_target", "relayed_msgs",
                   "agent_stats", "perception_ms_mean", "perception_ms_p95", "final_states"):
             print(f"{k:20s} {summary[k]}")
         print(f"saved to             {out}")
     finally:
         ev_f.close()
+        log_f.close()
         if writer:
             writer.release()
         cv2.destroyAllWindows()
         for a in agents:
-            if a.state != "DEAD":
+            if hasattr(a, "stop"):
+                a.stop()
+            elif a.state != "DEAD":
                 a.bus.close()
         if ground:
             ground.close()
-        for c in cams:
+        for c in cams + ([spec_cam] if spec_cam is not None else []):
             c.stop(); c.destroy()
         ids = traffic + [tw.id for tw in twins] + ([target.id] if target else [])
         client.apply_batch_sync([carla.command.DestroyActor(i) for i in ids], True)
