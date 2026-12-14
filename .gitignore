@@ -9,3 +9,4 @@ tests/_mock_mp_out/
 runs/
 __pycache__/
 .pytest_cache/
+perception/models/full/*.zip
