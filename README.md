@@ -263,7 +263,7 @@ pip install carla==0.9.15 ultralytics paho-mqtt opencv-python pandas matplotlib 
 
 python tests/test_units.py                               # quick check, no simulator needed
 python tests/offline_swarm_test.py                       # swarm logic, no simulator needed
-
+cd /d C:\carla\WindowsNoEditor
 CarlaUE4.exe -RenderOffScreen -quality-level=Low         # start CARLA (Town10HD)
 python sim/run_swarm.py --show-gt --record               # full mission, live view + recording
 python sim/run_swarm.py --multiprocess                   # every drone as its own process
