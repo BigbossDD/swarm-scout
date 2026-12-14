@@ -1,0 +1,9 @@
+{
+  "python": "3.12.16",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "torch": "2.11.0+cu128",
+  "ultralytics": "8.4.215",
+  "cuda": "12.8",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti",
+  "vram_gib": 12.0
+}

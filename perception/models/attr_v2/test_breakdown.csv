@@ -1,0 +1,7 @@
+slice,value,crops,make_acc,color_acc,type_acc
+altitude_band,15-30 m,1958,0.8922,0.8141,0.9718
+altitude_band,30-50 m,3728,0.8916,0.8035,0.9724
+altitude_band,50-80 m,6189,0.8698,0.7805,0.9619
+condition,day,5276,0.9041,0.7969,0.9672
+condition,night,1388,0.8631,0.8007,0.9716
+condition,rain,5211,0.8609,0.7877,0.9651

@@ -26,6 +26,7 @@ Decentralized rules
   failures   a peer silent for hb_timeout is dead; its claims and roles are reassigned
 """
 import math
+import random
 from collections import Counter
 from dataclasses import dataclass
 
@@ -37,6 +38,11 @@ class SwarmConfig:
     search_alt: float = 40.0
     confirm_alt: float = 25.0      # appearance-only confirmation (when plate_check is off)
     scan_alt: float = 12.0         # plate-reading altitude
+    scan_climb: float = 8.0        # m/s vertical speed for pop-down plate scans (less time exposed)
+    reverify_cooldown: float = 20.0
+    check_hold: float = 20.0       # s a peer's CHECKING claim on a car is respected
+    gps_sigma: float = 0.0         # m, std of GPS position error (random walk)
+    gps_tau: float = 30.0          # s, correlation time of the GPS error
     track_alt: float = 35.0
     overwatch_alt: float = 50.0
     overwatch_radius: float = 60.0
@@ -97,6 +103,9 @@ class DroneAgent:
         self.idcheck, self.handing_off = None, False
         self.reverify, self.ambiguous_t = False, -1e9
         self.taking_over = False
+        self.checks = {}                                    # peer -> CHECKING claim on a car
+        self.gps_err = [0.0, 0.0]
+        self._gps_rng = random.Random(1000 + idx)
         self.reads, self.scan = Counter(), None          # plate reads; scan status for the HUD
         self.auctions, self.retry_at = {}, {}
         self._last_hb = self._last_track_pub = -1e9
@@ -110,7 +119,12 @@ class DroneAgent:
         return (self.x, self.y)
 
     def pose(self):
+        """Pose as the drone believes it (from its GPS). Used for all its own reasoning."""
         return (self.x, self.y, self.z, self.yaw, self.pitch)
+
+    def true_pose(self):
+        """Where the drone really is (GPS error removed). Used only by the simulator."""
+        return (self.x - self.gps_err[0], self.y - self.gps_err[1], self.z, self.yaw, self.pitch)
 
     def _uid(self, kind):
         self._n += 1
@@ -142,6 +156,30 @@ class DroneAgent:
     def kill(self):
         self.state = "DEAD"
         self.bus.close()
+
+    def scan_target(self):
+        """Ground position of the car this drone is plate-scanning right now (for displays), or None."""
+        ref = None
+        if self.state == "CONFIRM":
+            ref = self.cands.get(self.confirm_cid)
+        elif self.state == "IDCHECK":
+            ref = self.idcheck
+        elif self.state == "TRACK" and self.reverify:
+            ref = self.target
+        return tuple(ref["pos"]) if ref and ref.get("pos") else None
+
+    def snapshot(self):
+        """Everything the simulator / displays need to know about this drone (multiprocess mode)."""
+        tg = None
+        if self.target and self.target.get("pos"):
+            tg = {k: self.target.get(k) for k in ("pos", "vel", "t", "tracker", "plate")}
+        relayed = getattr(self.bus, "stats", {}).get("relayed", 0) if self.bus else 0
+        return {"id": self.id, "idx": self.idx, "x": self.x, "y": self.y, "z": self.z, "yaw": self.yaw,
+                "pitch": self.pitch, "gps_err": list(self.gps_err), "state": self.state, "role": self.role,
+                "battery": self.battery, "scan": dict(self.scan) if self.scan else None,
+                "searched": sorted(self.searched), "target": tg, "lock_info": getattr(self, "lock_info", None),
+                "stats": dict(self.stats), "relayed": relayed, "t": self.t, "pad": self.pad,
+                "reverify": self.reverify, "scan_target_pos": self.scan_target(), "events": list(self.events)}
 
     # ------------------------------------------------------------------ main loop hooks
     def think(self, t):
@@ -176,7 +214,10 @@ class DroneAgent:
                            "plate": g.get("plate"), "cid": g.get("cid"), "lost_since": g.get("lost_since")}
             self._log(f"learned of LOCK from {m['from']}")
             self.stats["gossip_locks"] += 1
-            if self.state in ("SEARCH", "VERIFY", "CONFIRM"):
+            if g["tracker"] == self.id and self.state not in ("RTB", "CHARGING"):
+                self.last_seen = self.t                          # I was named tracker but missed the LOCK
+                self._set("TRACK")
+            elif self.state in ("SEARCH", "VERIFY", "CONFIRM"):
                 self._set("OVERWATCH")
         elif g["t"] > self.target.get("t", -1e9) and self.state != "TRACK":
             self.target.update(pos=tuple(g["pos"]), vel=tuple(g["vel"]), t=g["t"], tracker=g["tracker"])
@@ -203,7 +244,7 @@ class DroneAgent:
 
     def _on_CAND_UPDATE(self, m):
         c = self.cands.get(m["cid"])
-        if c:
+        if c and m["t"] >= c.get("t", -1e9):
             c.update(pos=tuple(m["pos"]), vel=tuple(m.get("vel", (0, 0))), t=m["t"])
             if self.state == "CONFIRM" and self.confirm_cid == m["cid"]:
                 self.goal = c["pos"]
@@ -240,7 +281,15 @@ class DroneAgent:
         if c.get("by") == self.id and self.target is None:
             self._lock(m["cid"], tuple(m["pos"]), tracker=m["from"], plate=m.get("plate"))
 
+    def _on_CHECKING(self, m):
+        self.checks[m["from"]] = {"pos": tuple(m["pos"]), "vel": tuple(m.get("vel", (0, 0))), "t": m["t"]}
+        if self.state == "IDCHECK" and self.idcheck and m["from"] < self.id \
+                and dist(self._extrap(self.idcheck, cap=2), tuple(m["pos"])) < self.cfg.gate:
+            self._log(f"{m['from']} already checking that car")
+            self._set("REACQUIRE")
+
     def _on_REJECT(self, m):
+        self.checks.pop(m["from"], None)
         self.rejected = [r for r in self.rejected if self.t - r["t"] < self.cfg.reject_track]
         self.rejected.append({"pos": tuple(m["pos"]), "vel": tuple(m.get("vel", (0, 0))), "t": m["t"]})
         if m.get("plate"):
@@ -276,6 +325,9 @@ class DroneAgent:
                 self._set("OVERWATCH")
             else:
                 return
+        self.checks.pop(m["from"], None)
+        if m["t"] < self.target.get("t", -1e9) and m["from"] == self.target.get("tracker"):
+            return                                            # out-of-order (delayed) older report
         self.target.update(pos=tuple(m["pos"]), vel=tuple(m["vel"]), t=m["t"], tracker=m["from"])
         if self.state in ("REACQUIRE", "IDCHECK") and not (self.taking_over and m.get("yielding")):
             self._set("OVERWATCH")
@@ -327,11 +379,20 @@ class DroneAgent:
                 self.handing_off = True
             self._log(f"{a['kind']} -> {winner} ({len(a['bids'])} bids)")
             if a["kind"] == "verify" and a.get("cid") in self.cands:
-                self.cands[a["cid"]]["confirmer"] = winner
+                self.cands[a["cid"]].update(confirmer=winner, award_t=self.t)
 
     # ------------------------------------------------------------------ decisions
     def _decide(self):
         c = self.cfg
+        pl = getattr(self, "_pending_lock", None)
+        if pl is not None:
+            if self.target is not None:
+                self._pending_lock = None
+            elif self.t - pl[0] > 3.0:                          # CONFIRM or LOCK lost: lock it myself
+                self._log("no LOCK heard after my match -> locking")
+                self._pending_lock = None
+                self._lock(pl[1], pl[2], tracker=self.id, plate=pl[3])
+                return
         if self.state not in ("RTB", "CHARGING", "DEAD") and self.battery < c.battery_rtb:
             if self.state == "TRACK":
                 self._handoff_lost()
@@ -355,6 +416,11 @@ class DroneAgent:
                 self._on_REJECT({"cid": self.own_cid, "pos": cand["pos"], "t": self.t, "from": self.id})
                 return
             confirmer = cand.get("confirmer")
+            pc = self.peers.get(confirmer)
+            if confirmer and pc and self.t - cand.get("award_t", self.t) > 3 and pc["t"] > cand["award_t"] + 0.5 \
+                    and pc["state"] not in ("CONFIRM",):
+                self._log(f"{confirmer} never took the job (lost AWARD?) -> re-auction")
+                cand["confirmer"] = confirmer = None                  # award was lost: sell it again
             open_auction = any(a["open"] and a.get("cid") == self.own_cid for a in self.auctions.values())
             confirmer_gone = confirmer is not None and confirmer not in self.live_peers()
             if not open_auction and (confirmer is None or confirmer_gone) and self.t >= self.retry_at.get("verify", 0):
@@ -367,6 +433,9 @@ class DroneAgent:
 
         elif self.state in ("CONFIRM", "IDCHECK"):
             ref = self.cands.get(self.confirm_cid) if self.state == "CONFIRM" else self.idcheck
+            if self.state == "IDCHECK" and ref and self.t - getattr(self, "_check_pub", -1e9) > 2.0:
+                self._check_pub = self.t                       # keep my claim on this car fresh
+                self._pub("CHECKING", pos=[round(v, 1) for v in ref["pos"]], vel=[round(v, 2) for v in ref.get("vel", (0, 0))])
             if ref is None or (self.state == "CONFIRM" and ref.get("status") != "open"):
                 self._set("OVERWATCH" if self.target else "SEARCH"); return
             if self.state == "CONFIRM" and self.target is not None:
@@ -380,7 +449,7 @@ class DroneAgent:
 
         elif self.state == "TRACK":
             if (c.plate_check and not self.reverify and self.t - self.ambiguous_t < 1.0
-                    and self.t - getattr(self, "_reverify_done", -1e9) > 10):
+                    and self.t - getattr(self, "_reverify_done", -1e9) > c.reverify_cooldown):
                 self._log("look-alike nearby: re-reading plate")
                 self.reverify, self._reverify_done = True, self.t
                 self.reads = Counter()
@@ -463,6 +532,7 @@ class DroneAgent:
                     self._lock(cid, ref["pos"], tracker=self.id, plate=plate)
                 else:
                     self.goal = ref["pos"]          # climb and wait for LOCK from the reporter
+                    self._pending_lock = (self.t, cid, tuple(ref["pos"]), plate)
                     if cand.get("by") not in self.live_peers():
                         self._lock(cid, ref["pos"], tracker=self.id, plate=plate)
             else:
@@ -546,7 +616,7 @@ class DroneAgent:
             for s, g, d in sorted(obs, key=lambda o: -o[0]):
                 if s < c.thr:
                     break
-                if self._is_cleared(g):
+                if self._is_cleared(g) or self._being_checked(g):
                     continue
                 if any(v.get("status") == "open" and dist(v["pos"], g) < c.gate for v in self.cands.values()):
                     continue
@@ -622,7 +692,7 @@ class DroneAgent:
 
         elif self.state == "REACQUIRE" and self.target:
             pred = self._predict()
-            cands = [o for o in obs if o[0] >= c.thr and not self._is_cleared(o[1])]
+            cands = [o for o in obs if o[0] >= c.thr and not self._is_cleared(o[1]) and not self._being_checked(o[1])]
             hit = self._nearest(cands, pred, c.thr, gate=c.gate * 4) if cands else None
             if hit:
                 self.idcheck = {"pos": hit[1], "vel": (0.0, 0.0), "t": self.t}
@@ -631,6 +701,7 @@ class DroneAgent:
                         and dist(hit[1], tg["pos"]) < 6)               # warm handoff: tracker still has it
                 if c.plate_check and not warm:
                     self._set("IDCHECK", goal=hit[1])
+                    self._pub("CHECKING", pos=[round(v, 1) for v in hit[1]], vel=[0, 0])
                     self.reads, self.last_seen = Counter(), self.t
                     self.scan = {"progress": 0.0, "plate": None, "result": None}
                 else:
@@ -654,6 +725,13 @@ class DroneAgent:
         age = min(cap, max(0.0, self.t - ref.get("t", self.t)))
         v = ref.get("vel", (0, 0))
         return (ref["pos"][0] + v[0] * age, ref["pos"][1] + v[1] * age)
+
+    def _being_checked(self, g):
+        for k, ch in self.checks.items():
+            age = self.t - ch["t"]
+            if age < self.cfg.check_hold and k in self.live_peers() and dist(g, self._extrap(ch, cap=age)) < 10 + 1.5 * age:
+                return True
+        return False
 
     def _is_cleared(self, g):
         for r in self.rejected:
@@ -768,7 +846,12 @@ class DroneAgent:
             self.x, self.y = self.x + dx * k, self.y + dy * k
             if d > 2:
                 self.yaw = math.degrees(math.atan2(dy, dx))
-        self.z += max(-c.climb * dt, min(c.climb * dt, alt - self.z))
+        vz = c.scan_climb if (self.state in ("CONFIRM", "IDCHECK") or self.reverify) else c.climb
+        self.z += max(-vz * dt, min(vz * dt, alt - self.z))
+        if c.gps_sigma > 0:                                  # Ornstein-Uhlenbeck GPS drift
+            a = dt / c.gps_tau
+            for i in (0, 1):
+                self.gps_err[i] += -a * self.gps_err[i] + c.gps_sigma * math.sqrt(2 * a) * self._gps_rng.gauss(0, 1)
         if self.state == "CHARGING":
             self.battery = min(100.0, self.battery + c.charge_rate * dt)
         else:

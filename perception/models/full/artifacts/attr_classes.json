@@ -1,0 +1,39 @@
+{
+  "make": [
+    "audi",
+    "bmw",
+    "carlamotors",
+    "chevrolet",
+    "citroen",
+    "dodge",
+    "ford",
+    "jeep",
+    "lincoln",
+    "mercedes",
+    "micro",
+    "mini",
+    "mitsubishi",
+    "nissan",
+    "seat",
+    "tesla",
+    "toyota",
+    "volkswagen",
+    "other"
+  ],
+  "color": [
+    "black",
+    "blue",
+    "cyan",
+    "gray",
+    "green",
+    "red",
+    "white",
+    "yellow"
+  ],
+  "type": [
+    "car",
+    "van",
+    "truck",
+    "bus"
+  ]
+}

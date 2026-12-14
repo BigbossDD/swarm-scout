@@ -60,11 +60,13 @@ class Car:
         if abs(self.x) > 100: self.h = math.pi - self.h
         if abs(self.y) > 80: self.h = -self.h
     def get_location(self): return Location(self.x, self.y, 0.0)
+    def set_transform(self, tf): self.x, self.y = tf.location.x, tf.location.y
 CARS = [Car("target")] + [Car("decoy") for _ in range(25)]
 CARS[0].type_id = "vehicle.toyota.prius"
 class World:
     frame = 0
     def get_settings(self): return Settings()
+    def set_weather(self, w): self.weather = w
     def apply_settings(self, s): pass
     def get_map(self): return Map()
     def get_blueprint_library(self): return Lib()
@@ -89,6 +91,12 @@ class Client:
     def get_world(self): return self.w
     def get_trafficmanager(self, p): return TM()
     def apply_batch_sync(self, b, s=False): return []
+class WeatherParameters:
+    def __init__(self, **k):
+        for f in ("cloudiness", "precipitation", "sun_altitude_angle", "wetness"): setattr(self, f, k.get(f, 0.0))
+WeatherParameters.ClearNoon = WeatherParameters(sun_altitude_angle=60)
+WeatherParameters.HardRainSunset = WeatherParameters(cloudiness=100, precipitation=100, sun_altitude_angle=10, wetness=100)
+carla.WeatherParameters = WeatherParameters
 carla.Location, carla.Rotation, carla.Transform, carla.Client = Location, Rotation, Transform, Client
 carla.command = types.SimpleNamespace(DestroyActor=lambda i: i)
 sys.modules["carla"] = carla
@@ -115,13 +123,20 @@ sys.modules["drone_live"] = dl
 
 import cv2  # noqa: E402
 SHOTS = []
-cv2.imshow = lambda name, img: SHOTS.append(img) if len(SHOTS) % 50 == 0 or True else None
-cv2.waitKey = lambda d=0: -1
+cv2.imshow = lambda name, img: SHOTS.append(img.copy())
+_kc = [0]
+def _wk(d=0):
+    _kc[0] += 1
+    return {300: ord("v"), 700: ord("v"), 900: ord("2"), 1100: ord("a")}.get(_kc[0], -1)
+cv2.waitKey = _wk
 cv2.destroyAllWindows = lambda: None
 import run_swarm  # noqa: E402
-sys.argv = ["run_swarm.py", "--show-gt", "--record", "--bus", "local", "--duration", "180", "--radio-range", "120",
-            "--battery", "100,100,100,60", "--drain", "0.5", "--out", str(ROOT / "tests" / "_mock_out")]
+sys.argv = ["run_swarm.py", "--show-gt", "--record", "--bus", "local", "--duration", "400", "--deadline", "300",
+            "--weather-at", "40", "--shoot-rate", "0.05", "--dropout-rate", "2", "--district-margin", "0", "--keep-running", "--duration", "260", "--out", str(ROOT / "tests" / "_mock_out")]
 run_swarm.main()
 
-cv2.imwrite(str(ROOT / "tests" / "_mock_out" / "screen.jpg"), SHOTS[len(SHOTS) * 2 // 3])
+cv2.imwrite(str(ROOT / "tests" / "_mock_out" / "screen.jpg"), SHOTS[-1])
+for k in (200, 400, 480):
+    if k < len(SHOTS): cv2.imwrite(str(ROOT / "tests" / "_mock_out" / f"view_{k}.jpg"), SHOTS[k])
+cv2.imwrite(str(ROOT / "tests" / "_mock_out" / "screen_mid.jpg"), SHOTS[len(SHOTS) // 3])
 print("screens", len(SHOTS), SHOTS[-1].shape)
