@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agents.drone_agent import DroneAgent, SwarmConfig  # noqa: E402
 from agents.geometry import dist, ground_to_pixel  # noqa: E402
-from comms.protocol import LocalBus, RadioClient  # noqa: E402
+from comms import LocalBus, RadioClient  # noqa: E402
 
 W, H, ROAD = 300.0, 240.0, 60.0
 JUNCTIONS = [(x, y) for x in range(0, int(W) + 1, int(ROAD)) for y in range(0, int(H) + 1, int(ROAD))]

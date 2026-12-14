@@ -1,5 +1,7 @@
-"""Smoke-test run_swarm.py --multiprocess (4 drone processes over MQTT) against mock CARLA.
-Needs an MQTT broker on localhost:1883."""
+"""Smoke-test run_swarm.py against mock CARLA with any options (MP_ARGS), e.g.
+    MP_ARGS="--multiprocess" python tests/mock_multiprocess_test.py        (needs an MQTT broker on :1883)
+    MP_ARGS="--bus local --headless --kill tracker+20" python tests/mock_multiprocess_test.py
+    KILL_TARGET=600 MP_ARGS="--bus local --headless" python tests/mock_multiprocess_test.py   (ABORTED path)"""
 
 import math
 import random
@@ -13,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "sim"))
 from agents.geometry import ground_to_pixel  # noqa: E402
 
+import os  # noqa: E402
+KILL_AT = int(os.environ.get("KILL_TARGET", "0"))
+_FRAME = [0]
 rng = random.Random(3)
 W, H = 640, 480
 
@@ -61,7 +66,10 @@ class Car:
         self.x += self.v * math.cos(self.h) * dt; self.y += self.v * math.sin(self.h) * dt
         if abs(self.x) > 100: self.h = math.pi - self.h
         if abs(self.y) > 80: self.h = -self.h
-    def get_location(self): return Location(self.x, self.y, 0.0)
+    def get_location(self):
+        if self.kind == "target" and KILL_AT and _FRAME[0] >= KILL_AT:
+            raise RuntimeError("actor destroyed")            # KILL_TARGET=<frame>: simulator removes the car
+        return Location(self.x, self.y, 0.0)
     def set_transform(self, tf): self.x, self.y = tf.location.x, tf.location.y
 CARS = [Car("target")] + [Car("decoy") for _ in range(25)]
 CARS[0].type_id = "vehicle.toyota.prius"
@@ -78,7 +86,7 @@ class World:
     def get_actors(self, ids):
         s = set(ids); return [c for c in CARS if c.id in s]
     def tick(self):
-        self.frame += 1
+        self.frame += 1; _FRAME[0] = self.frame
         for c in CARS: c.step(0.05)
         for cam in CAMS:
             cam.cb(Img(self.frame, cam.idx))
@@ -140,6 +148,8 @@ if __name__ == "__main__":
                 "--weather-at", "40", "--shoot-rate", "0.05", "--dropout-rate", "2", "--district-margin", "0", "--duration", "260", "--out", str(ROOT / "tests" / "_mock_mp_out")]
     run_swarm.main()
 
+    if not SHOTS:
+        sys.exit(0)
     cv2.imwrite(str(ROOT / "tests" / "_mock_out" / "screen.jpg"), SHOTS[-1])
     for k in (200, 400, 480):
         if k < len(SHOTS): cv2.imwrite(str(ROOT / "tests" / "_mock_out" / f"view_{k}.jpg"), SHOTS[k])

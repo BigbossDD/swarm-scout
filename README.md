@@ -103,8 +103,8 @@ Each run is a full mission with clear rules: the swarm has **6 minutes** to give
 *5 runs where CARLA removed the target car after a crash were excluded.*
 
 **Key findings**
-1. **Close-range plate verification is what makes the swarm reliable.** Without it, the swarm locked onto a twin in every run (0/8 correct first locks) and the mission success rate fell from 87% to 25% (Fisher's exact test, p ≈ 0.003).
-2. **More drones mainly buy resilience.** Every swarm size finds the target in a similar time (median lock about 30 s). But after losing it, 4 drones re-acquire in **8 s**, against **57 s** for 2. Mission success rises from 57% (1 drone) to 79% (2) to 87% (4), a trend (p ≈ 0.09 for 4 vs 1) that more runs would firm up.
+1. **Close-range plate verification is what makes the swarm reliable.** Without it, the swarm locked onto a twin in every run (0/8 correct first locks) and the mission success rate fell from 87% to 25% (Fisher's exact test, two-sided p ≈ 0.006).
+2. **More drones mainly buy resilience.** Every swarm size finds the target in a similar time (median lock about 30 s). But after losing it, 4 drones re-acquire in **8 s**, against **57 s** for 2. Mission success rises from 57% (1 drone) to 79% (2) to 87% (4), a trend that is not yet significant at this sample size (p ≈ 0.11 for 4 vs 1, two-sided) and that more runs would firm up.
 3. **Realism costs time, not the mission.** Ideal and realistic conditions both succeed reliably. Noise, packet loss and threats slow the handover from 81 s to 100 s and reduce time on target from 0.99 to 0.89.
 4. **Losing the tracker is the hardest case.** A peer takes over, but re-acquisition takes about 36 s, and the mission still succeeds 71% of the time.
 
@@ -120,20 +120,137 @@ Dataset v2 respawns all traffic every 150 frames (about **6,000 distinct cars**)
 | **SwarmScout-Synth v2** (ours) | 9,000 aerial frames and 79,000 labeled vehicle crops from CARLA, 15–80 m altitude, 7 weather conditions, instance-disjoint splits |
 | [VisDrone-DET](https://github.com/VisDrone/VisDrone-Dataset) | Real drone images; real-world detector baseline and sim-to-real check |
 
-## Repository layout
+## How the code is organized
+
+The code is split into small modules with one job each. Four packages build on each other:
+
+```mermaid
+flowchart TB
+    subgraph M["mission/ · one run in CARLA (the simulator side)"]
+        RUN["runner.py<br/>Mission: setup · step · score · teardown"]
+        RUN --- W["world.py · sensors.py<br/>CARLA, cameras, plate reader"]
+        RUN --- S["suspect.py · failures.py<br/>threats, --kill"]
+        RUN --- G["ground.py · referee.py<br/>base station, scoring"]
+        RUN --- D["display.py · director.py<br/>live screen, recording"]
+        RUN --- SW["swarm.py · drone_proc.py<br/>in-process or one process per drone"]
+    end
+    SW --> A["agents/ · one drone<br/>DroneAgent = behaviour mixins + core"]
+    A --> C["comms/ · messages, MQTT / local transport, simulated radio"]
+    G --> C
+    E["experiments/ · configs x seeds → tables, plots, tests"] -->|runs| M
+```
+
+**Rule of thumb:** `agents/` never touches the simulator or ground truth. Only `mission/` does, and only to simulate sensors and to score the mission.
+
+### Repository layout
 
 ```
-sim/run_swarm.py       mission runner (CARLA, perception, ground station, displays, recording)
-sim/drone_proc.py      one drone as its own OS process (--multiprocess)
-sim/spectator.py       director's view: chase cam / cinematic overview with overlays
-sim/generate_dataset*  synthetic dataset generators
-agents/                DroneAgent (state machine, auctions, tracking) and camera geometry
-comms/                 message bus: MQTT, in-process, simulated short-range radio
-perception/            training notebook, classifier training, exported models
-experiments/           batch experiment runner and aggregation (tables, plots, CIs)
-scripts/make_demo.py   recorded mission -> captioned highlight video + GIF
-tests/                 offline swarm tests and mock-simulator tests (no CARLA needed)
+sim/run_swarm.py          entry point of a mission (thin wrapper around mission/runner.py)
+sim/drone_live.py         perception backend + traffic spawner (YOLO + attribute classifier)
+sim/generate_dataset*.py  synthetic dataset generators        sim/altitude_sweep.py  recognition vs altitude
+agents/                   one autonomous drone (see table below)
+comms/                    messages, transports, simulated radio
+mission/                  one mission in CARLA (see table below)
+experiments/              batch runs and aggregation
+perception/               training notebook, classifier training, exported models
+scripts/make_demo.py      recorded mission -> captioned highlight video + GIF
+tests/                    unit tests, offline swarm tests, mock-simulator tests (no CARLA needed)
 ```
+
+### agents/: one drone
+
+`DroneAgent` is assembled from one mixin per concern. `core.py` runs the same three-phase step for every drone and hands each phase to a per-state method, for example `_decide_track` for the TRACK state.
+
+| Module | What it does | Key names |
+|---|---|---|
+| `drone_agent.py` | Assembles the agent; lists the states | `DroneAgent`, `SwarmConfig` |
+| `config.py` | Every tunable parameter (altitudes, thresholds, timeouts, battery) | `SwarmConfig`, `STATES` |
+| `core.py` | State, bookkeeping, and the step skeleton `perceive → think → move` | `AgentCore`, `_handler()` |
+| `handlers.py` | One method per radio message type | `_on_HEARTBEAT`, `_on_LOCK`, … |
+| `auctions.py` | Contract-net auctions: sell a job, bid, award | `_auction`, `_bid_cost` |
+| `search.py` | SEARCH: claim cells, report candidates | `_pick_cell`, `_perceive_search` |
+| `verification.py` | VERIFY, CONFIRM, IDCHECK: plate scans, CONFIRM / REJECT, LOCK | `_finish_scan`, `_lock` |
+| `tracking.py` | TRACK and REACQUIRE: follow, swap detection, handoff, spiral search | `_handoff_lost`, `_goal_reacquire` |
+| `support.py` | OVERWATCH roles: relay, intercept, ring | `_support_slot`, `relay_points` |
+| `energy.py` | Battery drain, return to base, charging, relaunch | `_check_battery` |
+| `estimation.py` | Pure maths: association, velocity, extrapolation, target score | `nearest`, `extrapolate`, `target_score` |
+| `geometry.py` | Camera geometry: pixel ↔ ground | `pixel_to_ground`, `ground_to_pixel` |
+
+**One drone step:**
+
+| Phase | Called by the simulator | Dispatches to |
+|---|---|---|
+| `perceive(t, dets, plate_reader)` | with this drone's detections | `_perceive_<state>(obs, plate_reader)` |
+| `think(t)` | every tick | `_on_<TYPE>` for each message, then auctions, then `_decide_<state>()` |
+| `move(dt)` | every tick | `_goal_<state>()` returns `(goal, altitude)`, then flight, GPS drift, battery |
+
+A state without a method for a phase simply does nothing in that phase.
+
+### comms/: how drones talk
+
+| Module | What it does |
+|---|---|
+| `messages.py` | The 14 message types and what each one means |
+| `transport.py` | `LocalBus` (in-process) and `MqttBus` (Mosquitto), with the same interface |
+| `radio.py` | `RadioClient`: range, packet loss, delay and multi-hop relay on top of any transport |
+| `protocol.py` | Compatibility module: re-exports all of the above |
+
+### mission/: one run in CARLA
+
+`Mission.step()` in `runner.py` runs one simulation tick as eight stages, always in this order:
+
+| # | Stage | Module |
+|---|---|---|
+| 1 | Every drone thinks and moves | `swarm.py` (in-process) or `drone_proc.py` (`--multiprocess`) |
+| 2 | Cameras follow the drones' true poses; CARLA ticks | `sensors.py`, `world.py` |
+| 3 | Weather changes; the suspect shoots at low drones and evades | `world.py`, `suspect.py` |
+| 4 | Camera frame → perception → that drone's `perceive()`; plate reads | `sensors.py`, `perception.py` |
+| 5 | The ground station hears the radio and updates the operator map | `ground.py` |
+| 6 | Lock correctness, time on target, handover / deadline / escape | `referee.py` |
+| 7 | `--kill` failure injection | `failures.py` |
+| 8 | Live screen and `--record` video | `display.py`, `director.py` |
+
+The rest of the package: `cli.py` holds every command-line option, grouped (`python sim/run_swarm.py --help`); `district.py` holds the district grid as pure geometry; `missionlog.py` writes `log.txt` and `events.jsonl`.
+
+**Outputs of a run** (`runs/swarm/<time>/`):
+- `summary.json`: every metric, read by `experiments/`.
+- `log.txt`: a human-readable timeline, read by `scripts/make_demo.py`.
+- `events.jsonl`: every message the ground station heard.
+- `mission.mp4`: the screen recording, made with `--record`.
+
+### experiments/
+
+| Module | What it does |
+|---|---|
+| `configs.py` | The configurations (one line each) and which pairs to test for significance |
+| `run_experiments.py` | Runs configurations × seeds; resumable, restarts CARLA on a crash |
+| `aggregate.py` | `results/runs.csv`, `summary.csv`, `summary.md` (with Fisher tests), plots |
+| `stats.py` | Wilson confidence interval and Fisher's exact test, with no SciPy needed |
+| `carla_ctl.py` | Checks that CARLA is up, and restarts it |
+
+### Extending the system
+
+| To add… | Change |
+|---|---|
+| A drone parameter | A field in `agents/config.py`. If it should be a command-line option, also `mission/cli.py` and `swarm_config()` in `mission/runner.py`. |
+| A drone state | Its name in `STATES`, then `_decide_<state>`, and as needed `_perceive_<state>` and `_goal_<state>`, in the mixin it belongs to (or a new mixin added to `DroneAgent`) |
+| A message type | An entry in `comms/messages.py` and `_on_<TYPE>` in `agents/handlers.py`. Add it to `QUIET` if it is too frequent to log. |
+| A suspect behaviour or a threat | `mission/suspect.py`, called from stage 3 of `Mission.step()` |
+| A mission rule or metric | `mission/referee.py`. New metrics go in `new_metrics()`, so they reach `summary.json`. |
+| An experiment | One line in `CONFIGS` in `experiments/configs.py`, and optionally a pair in `COMPARISONS` |
+| A caption in the demo video | A regex in `MOMENTS` in `scripts/make_demo.py`, matching a line that `mission/ground.py` or the runner writes to `log.txt` |
+
+### Tests (no CARLA or GPU needed)
+
+```bash
+python tests/test_units.py                                       # ~1 s: maths, agent basics, radio, referee
+python tests/offline_swarm_test.py                               # ~2 min: full swarm in a fake grid city, 12-seed comparisons
+python tests/mock_runner_test.py                                 # ~2 min: the whole runner against a fake CARLA
+MP_ARGS="--bus local --headless --kill tracker+20" python tests/mock_multiprocess_test.py   # any runner options
+MP_ARGS="--multiprocess" python tests/mock_multiprocess_test.py                             # needs Mosquitto
+```
+
+On Windows cmd, set the variable first: `set MP_ARGS=--multiprocess` and then run the script. Both mock tests write screenshots to `tests/_mock_out/` (or `_mock_mp_out/`).
 
 ## Quick start
 
@@ -144,6 +261,7 @@ python -m venv .venv && .venv\Scripts\activate            # Linux: source .venv/
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install carla==0.9.15 ultralytics paho-mqtt opencv-python pandas matplotlib scipy
 
+python tests/test_units.py                               # quick check, no simulator needed
 python tests/offline_swarm_test.py                       # swarm logic, no simulator needed
 
 CarlaUE4.exe -RenderOffScreen -quality-level=Low         # start CARLA (Town10HD)
@@ -152,6 +270,7 @@ python sim/run_swarm.py --multiprocess                   # every drone as its ow
 python sim/run_swarm.py --ideal                          # no noise / loss / threats / weather
 python sim/run_swarm.py --kill tracker+20                # destroy the tracker 20 s after lock
 python sim/run_swarm.py --radio-range 150                # short radio: relays + gossip
+python sim/run_swarm.py --help                           # every option, grouped
 
 python experiments/run_experiments.py                    # all configurations x seeds (resumable)
 python scripts/make_demo.py runs/swarm/<run>             # highlight video from a recorded run

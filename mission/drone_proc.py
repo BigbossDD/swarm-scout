@@ -1,5 +1,6 @@
 """
 One SwarmScout drone as an independent OS process (used by run_swarm.py --multiprocess).
+mission/swarm.py starts one ProcAgent per drone; this module is all a drone process imports.
 
 The process holds ONE DroneAgent, its own MQTT connection (wrapped in the simulated radio)
 and nothing else: no simulator, no GPU, no other drone's memory. Each simulation step the
@@ -17,7 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agents.drone_agent import DroneAgent, SwarmConfig  # noqa: E402
-from comms.protocol import MqttBus, RadioClient  # noqa: E402
+from comms import MqttBus, RadioClient  # noqa: E402
 
 
 def drone_main(spec, conn):

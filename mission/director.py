@@ -1,5 +1,5 @@
 """
-Director's view for SwarmScout: an extra (non-drone) camera with overlay graphics.
+Director's view for SwarmScout (used by mission/display.py): an extra (non-drone) camera with overlay graphics.
 
 Views (switch with V; 1-4 pick the chase drone; A = auto chase):
   DRONES    the 2x2 grid of drone cameras (default mission view)
