@@ -4,3 +4,8 @@ data/
 runs/
 *.pt
 *.mp4
+tests/_mock_out/
+tests/_mock_mp_out/
+runs/
+__pycache__/
+.pytest_cache/
